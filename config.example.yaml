@@ -22,9 +22,9 @@ human:                        # 게시 전 사람 같은 브라우징 (클릭/�
   after_post_dwell_sec: [0, 0]
 
 ai:                           # AI 글 생성 (GUI 의 'AI 작성' 탭). API 키는 공유 금지
-  api_key: ""              # 또는 환경변수 ANTHROPIC_API_KEY
-  model: claude-opus-5-5      # 비용을 줄이려면 claude-sonnet-5-5 등으로 변경
-  effort: medium              # low | medium | high (높을수록 오래 걸리고 비쌈)
+  api_key: ""              # OpenAI 또는 Anthropic 키 (또는 환경변수 OPENAI_API_KEY / ANTHROPIC_API_KEY)
+  model: gpt-4.1              # OpenAI(gpt-4.1 / gpt-4.1-mini) 또는 Claude(claude-sonnet-5-5 등)
+  effort: medium              # low | medium | high (추론/Claude 모델에서 사용)
   max_images: 6               # AI 에게 보내는 사진 최대 장수
   use_fallback: true          # 정책 거절 시 서버가 자동으로 다른 모델로 재시도
 
@@ -36,7 +36,8 @@ chrome:              # chrome 방식 옵션 (선택). 프로필은 profiles/<계
 
 dolphin:             # browser: dolphin 일 때만 사용
   local_api: "http://localhost:3001"
-  token: "여기에_Dolphin_API_토큰"
+  token: "여기에_Dolphin_API_토큰"   # 또는 환경변수 DOLPHIN_API_TOKEN
+  headless: false                  # true: 창 없이 실행 (수동 로그인 시 false 권장)
 
 accounts:
   - name: acc1

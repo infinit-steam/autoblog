@@ -10,7 +10,7 @@ import random
 import re
 import time
 
-from common import PACE, IMAGE_EXT, VIDEO_EXT, human_pause, resolve_media
+from common import PACE, IMAGE_EXT, VIDEO_EXT, human_pause, resolve_media, type_text
 
 NAME = "instagram"
 LOGIN_URL = "https://www.instagram.com/accounts/login/"
@@ -90,7 +90,7 @@ def _validate(files, caption: str):
 
 def _open_composer(page, files):
     page.goto("https://www.instagram.com/", wait_until="domcontentloaded")
-    page.wait_for_timeout(2500)
+    human_pause(0.8, 1.5)
     _dismiss_popups(page)
     _click(page, TXT["create"], role="link")
     # 일부 UI 는 '만들기' 뒤에 '게시물' 하위 메뉴가 나온다
@@ -138,7 +138,7 @@ def _type_caption(page, caption: str):
         if i:
             page.keyboard.press("Enter")
         if line:
-            page.keyboard.type(line, delay=random.randint(*PACE["body_delay"]))
+            type_text(page, line, PACE["body_delay"])
     if re.search(r"#\w+$", caption):
         page.keyboard.type(" ")  # 끝이 해시태그면 추천 목록이 열려 있으니 공백으로 닫는다
     human_pause(1, 2)

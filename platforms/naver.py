@@ -5,7 +5,7 @@ import re
 import time
 from pathlib import Path
 
-from common import ROOT, PACE, human_pause, normalize_image_markers
+from common import ROOT, PACE, human_pause, normalize_image_markers, type_text
 
 NAME = "naver"
 LOGIN_URL = "https://nid.naver.com/nidlogin.login"
@@ -24,6 +24,9 @@ SEL = {
     "save_btn": "button[class*=save_btn]",         # 상단 '저장'(임시저장)
     "image_btn": "button.se-image-toolbar-button",  # 툴바 '사진'
     "image_comp": ".se-component.se-image",
+    "image_link_btn": "button.se-link-toolbar-button, button[data-name='link'], button[aria-label*='링크']",
+    "link_input": "input[placeholder*='URL'], input[placeholder*='링크'], input[type='url'], .se-custom-layer input[type='text']",
+    "link_confirm": "button.se-popup-button-confirm, button[class*='confirm'], button[aria-label*='확인'], button[aria-label*='적용']",
     "help_close": ".se-help-panel-close-button",  # 도움말 패널
 }
 
@@ -53,7 +56,15 @@ def close_help_panel(page, f) -> bool:
     return False
 
 
-IMAGE_RE = re.compile(r"^\s*\[\[image:(.+?)\]\]\s*$")  # [[image:a.jpg]] 또는 [[image:a.jpg|b.jpg]]
+IMAGE_RE = re.compile(r"^\s*\[\[image:(.+?)\]\]\s*$")  # [[image:a.jpg]] 또는 [[image:a.jpg@@https://...]]
+
+
+def _parse_image_item(part: str) -> tuple[str, str]:
+    """'a.jpg@@https://...' 에서 (파일경로, 링크URL) 을 분리."""
+    if "@@" in part:
+        p, url = part.split("@@", 1)
+        return p.strip(), url.strip()
+    return part.strip(), ""
 
 
 def resolve_image(path: str, base_dir) -> Path:
@@ -78,11 +89,12 @@ def check_images(body: str, base_dir):
     for line in normalize_image_markers(body).splitlines():
         m = IMAGE_RE.match(line)
         if m:
-            for path in m.group(1).split("|"):
+            for part in m.group(1).split("|"):
+                path, _ = _parse_image_item(part)
                 try:
-                    resolve_image(path.strip(), base_dir)
+                    resolve_image(path, base_dir)
                 except FileNotFoundError:
-                    missing.append(path.strip())
+                    missing.append(path)
     if missing:
         raise FileNotFoundError(
             "본문에 쓴 사진 파일이 이 PC에 없습니다: " + ", ".join(dict.fromkeys(missing)) +
@@ -116,6 +128,38 @@ def upload_image(page, path: Path):
         timeout=UPLOAD_TIMEOUT_MS)
     page.locator(f"{SEL['image_comp']} img").nth(before).wait_for(timeout=UPLOAD_TIMEOUT_MS)
     human_pause(1.5, 3)
+    return before
+
+
+def attach_image_link(page, f, img_index: int, url: str):
+    """업로드된 이미지(img_index)를 선택해 링크 URL을 삽입한다."""
+    if not url:
+        return
+    f.locator(f"{SEL['image_comp']} img").nth(img_index).click()
+    human_pause(0.4, 0.8)
+    link_btn = f.locator(SEL["image_link_btn"]).locator("visible=true").first
+    link_btn.wait_for(state="visible", timeout=10000)
+    link_btn.click()
+    human_pause(0.3, 0.6)
+    inp = f.locator(SEL["link_input"]).locator("visible=true").first
+    inp.wait_for(state="visible", timeout=10000)
+    inp.click()
+    inp.fill(url)
+    page.keyboard.press("Enter")
+    human_pause(0.3, 0.5)
+    # Enter 로 닫히지 않는 경우 확인/적용 버튼 클릭
+    if inp.is_visible():
+        confirm = f.locator(SEL["link_confirm"]).locator("visible=true")
+        if confirm.count():
+            confirm.first.click()
+        else:
+            f.get_by_role("button", name=re.compile(r"^(확인|적용)$")).first.click()
+    human_pause(0.4, 0.8)
+    # 이미지 선택 해제 후 마지막 본문 문단으로 커서 이동
+    bodies = f.locator(SEL["body"])
+    if bodies.count():
+        bodies.last.click()
+        human_pause(0.2, 0.4)
 
 
 def write_post(page, blog_id: str, title: str, body: str, dry_run: bool = False, base_dir=None,
@@ -142,7 +186,7 @@ def write_post(page, blog_id: str, title: str, body: str, dry_run: bool = False,
 
     # 제목
     f.locator(SEL["title"]).first.click()
-    page.keyboard.type(title, delay=random.randint(*PACE["type_delay"]))
+    type_text(page, title, PACE["type_delay"])
     human_pause()
 
     # 본문 (줄 단위 입력). `[[image:경로]]` 한 줄은 그 위치에 사진 업로드.
@@ -161,16 +205,20 @@ def write_post(page, blog_id: str, title: str, body: str, dry_run: bool = False,
         if m:
             if not after_image:
                 page.keyboard.press("Enter")
-            for path in m.group(1).split("|"):
-                img = resolve_image(path.strip(), base_dir)
+            for part in m.group(1).split("|"):
+                path, link_url = _parse_image_item(part)
+                img = resolve_image(path, base_dir)
                 print(f"[입력] 사진 업로드 중: {img.name} ({img.stat().st_size // 1024}KB)", flush=True)
-                upload_image(page, img)
+                idx = upload_image(page, img)
+                if link_url:
+                    print(f"[입력] 사진 링크 삽입: {link_url}", flush=True)
+                    attach_image_link(page, f, idx, link_url)
             after_image = True
             continue
         if not after_image:
             page.keyboard.press("Enter")
         if line:
-            page.keyboard.type(line, delay=random.randint(*PACE["body_delay"]))
+            type_text(page, line, PACE["body_delay"])
             done_chars += len(line)
         after_image = False
         if done_chars - last_report >= 300 and n_chars:  # 300자마다 진행 상황
@@ -207,7 +255,10 @@ def precheck(account: dict, row: dict, body: str, base_dir):
 def current_blog_id(page) -> str | None:
     """로그인한 계정의 블로그 ID. 네이버의 '내 블로그' 주소가 본인 블로그로 이동하는 것을 이용한다."""
     page.goto("https://blog.naver.com/MyBlog.naver", wait_until="domcontentloaded")
-    page.wait_for_timeout(1500)
+    try:
+        page.wait_for_url(lambda u: "MyBlog.naver" not in u, timeout=5000)
+    except Exception:
+        pass
     m = re.match(r"https?://(?:m\.)?blog\.naver\.com/([A-Za-z0-9_\-]+)(?:[/?#]|$)", page.url)
     return m.group(1) if m else None  # 'MyBlog.naver' 처럼 점이 있는 주소는 매치되지 않는다
 

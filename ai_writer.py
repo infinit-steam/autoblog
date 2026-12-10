@@ -1,7 +1,7 @@
-"""AI 글 생성 (Claude API). GUI/CLI 공용, 화면 없음.
+"""AI 글 생성 (OpenAI / Claude API). GUI/CLI 공용, 화면 없음.
 
 주제·프롬프트·말투·분량·키워드(+선택적으로 사진)를 보내 제목 / 네이버 본문 / 인스타 캡션을 JSON 으로 받는다.
-설정: config.yaml 의 `ai:` 섹션 (api_key 또는 환경변수 ANTHROPIC_API_KEY).
+설정: config.yaml 의 `ai:` 섹션 (api_key 또는 환경변수 OPENAI_API_KEY / ANTHROPIC_API_KEY).
 """
 import base64
 import io
@@ -10,6 +10,7 @@ import os
 import re
 from pathlib import Path
 
+import requests
 import yaml
 
 import topics
@@ -71,6 +72,14 @@ MODES = {
 }
 DEFAULT_MODE = "predict"
 
+SYSTEM_CUSTOM_SUFFIX = """
+출력 형식 규칙 (반드시 준수):
+- 지정된 JSON 스키마로만 응답하세요.
+- title: 네이버 블로그 글 제목
+- naver_body: 본문만 작성 (제목 제외). 문단은 빈 줄로 구분하고 마크다운 문법은 쓰지 마세요. 사용 가능한 이미지가 있으면 문맥에 맞는 문단 사이 별도 줄에 [[image:../media/파일명]] 만 넣으세요.
+- instagram_caption, threads_post: 요청되지 않은 플랫폼은 빈 문자열("")로 두세요.
+- notes: 특이사항이 없으면 빈 문자열(""), unverified: 없으면 빈 배열([])로 두세요."""
+
 SCHEMA = {
     "type": "object",
     "properties": {
@@ -91,6 +100,23 @@ class AIError(Exception):
 
 
 # ---------------------------------------------------------------- 설정 / 프리셋
+def detect_provider(model: str, api_key: str, explicit: str = "") -> str:
+    p = (explicit or "").strip().lower()
+    if p in ("openai", "anthropic"):
+        return p
+    m = (model or "").strip().lower()
+    if m.startswith(("gpt-", "o1", "o3", "o4", "chatgpt-")):
+        return "openai"
+    if m.startswith("claude-"):
+        return "anthropic"
+    k = (api_key or "").strip()
+    if k.startswith("sk-ant-"):
+        return "anthropic"
+    if k.startswith("sk-"):
+        return "openai"
+    return "anthropic"
+
+
 def load_ai_config() -> dict:
     try:
         cfg = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8")) or {}
@@ -98,8 +124,16 @@ def load_ai_config() -> dict:
         cfg = {}
     ai = cfg.get("ai") or {}
     model = ai.get("model") or DEFAULT_MODEL
+    api_key = (
+        ai.get("api_key")
+        or os.environ.get("OPENAI_API_KEY")
+        or os.environ.get("ANTHROPIC_API_KEY")
+        or ""
+    ).strip()
+    provider = detect_provider(model, api_key, ai.get("provider", ""))
     return {
-        "api_key": (ai.get("api_key") or os.environ.get("ANTHROPIC_API_KEY") or "").strip(),
+        "provider": provider,
+        "api_key": api_key,
         "model": model,
         "effort": ai.get("effort") or "medium",
         "max_images": int(ai.get("max_images") or 6),
@@ -134,7 +168,7 @@ def encode_image(path: Path, max_side: int = 1280) -> tuple[str, str]:
     return "image/jpeg", base64.standard_b64encode(buf.getvalue()).decode("ascii")
 
 
-def build_content(topic: str, prompt: str, tone: dict, platforms, naver_chars: int, ig_chars: int,
+def build_content(topic: str, prompt: str, tone: dict | None, platforms, naver_chars: int, ig_chars: int,
                   keywords: str, use_images: bool, max_images: int, mode: str = DEFAULT_MODE,
                   threads_chars: int = 300) -> tuple[list[dict], list[str], list[str]]:
     """user 메시지 content 블록, 사진으로 보낸 파일명, 알림 메모를 돌려준다."""
@@ -150,8 +184,9 @@ def build_content(topic: str, prompt: str, tone: dict, platforms, naver_chars: i
 
     lines = [f"# 요청\n{prompt.strip()}", "",
              "# 조건",
-             f"- 작성할 플랫폼: {', '.join(plat_names)}",
-             f"- 말투({tone['name']}): {tone['instruction']}"]
+             f"- 작성할 플랫폼: {', '.join(plat_names)}"]
+    if tone:
+        lines.append(f"- 말투({tone['name']}): {tone['instruction']}")
     if "naver" in platforms:
         lines.append(
             f"- 네이버 본문 분량: 공백 포함 {int(naver_chars * 0.9)}~{int(naver_chars * 1.1)}자 (목표 {naver_chars}자)"
@@ -244,12 +279,318 @@ def normalize_result(result: dict, platforms, image_names: list[str],
     return r, problems, warns
 
 
+def inject_images_evenly(body: str, image_names: list[str], links: list[str] | None = None) -> str:
+    """본문 문단 사이에 [[image:../media/파일명]] (또는 @@링크) 마커를 균등하게 배치한다."""
+    if not image_names or not body.strip() or MARKER_RE.search(body):
+        return body
+    paras = [p.strip() for p in re.split(r"\n\s*\n", body.strip()) if p.strip()]
+    if not paras:
+        return body
+    clean_links = [l.strip() for l in (links or [])]
+
+    def _marker(idx: int) -> str:
+        name = image_names[idx]
+        link = ""
+        if len(clean_links) == 1:
+            link = clean_links[0]
+        elif idx < len(clean_links):
+            link = clean_links[idx]
+        return f"[[image:../media/{name}@@{link}]]" if link else f"[[image:../media/{name}]]"
+
+    step = max(1, len(paras) // (len(image_names) + 1))
+    out, img_idx = [], 0
+    for i, p in enumerate(paras, 1):
+        out.append(p)
+        if img_idx < len(image_names) and (i % step == 0 or i == len(paras)):
+            out.append(_marker(img_idx))
+            img_idx += 1
+    while img_idx < len(image_names):
+        out.append(_marker(img_idx))
+        img_idx += 1
+    return "\n\n".join(out)
+
+
 # ---------------------------------------------------------------- 호출
 def make_client(ai_cfg: dict):
     if not ai_cfg["api_key"]:
-        raise AIError("API 키가 없습니다. config.yaml 의 ai.api_key 에 넣거나 환경변수 ANTHROPIC_API_KEY 를 설정하세요.")
+        raise AIError("API 키가 없습니다. config.yaml 의 ai.api_key 에 넣거나 환경변수 OPENAI_API_KEY / ANTHROPIC_API_KEY 를 설정하세요.")
+    if ai_cfg.get("provider") == "openai":
+        return None
     import anthropic
     return anthropic.Anthropic(api_key=ai_cfg["api_key"], timeout=240.0)
+
+
+def _to_openai_messages(messages: list[dict], system: str) -> list[dict]:
+    out = [{"role": "system", "content": system}]
+    for msg in messages:
+        c = msg["content"]
+        if isinstance(c, list):
+            parts = []
+            for b in c:
+                if b.get("type") == "text":
+                    parts.append({"type": "text", "text": b["text"]})
+                elif b.get("type") == "image":
+                    src = b["source"]
+                    parts.append({
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{src['media_type']};base64,{src['data']}"},
+                    })
+            out.append({"role": msg["role"], "content": parts})
+        else:
+            out.append({"role": msg["role"], "content": c})
+    return out
+
+
+def _call_openai(ai_cfg: dict, messages: list[dict], system: str) -> tuple[str, dict, str]:
+    model = ai_cfg["model"]
+    if str(model).lower().startswith("claude-"):
+        raise AIError(f"OpenAI API 키가 설정되었지만 model 이 '{model}' 입니다. config.yaml 의 ai.model 을 gpt-4.1 또는 gpt-4.1-mini 등으로 바꾸세요.")
+    is_reasoning = bool(re.match(r"^(o1|o3|o4|gpt-5)", str(model).lower()))
+    payload = {
+        "model": model,
+        "messages": _to_openai_messages(messages, system),
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "autoblog_post", "strict": True, "schema": SCHEMA},
+        },
+    }
+    if is_reasoning:
+        payload["max_completion_tokens"] = 16000
+        payload["reasoning_effort"] = ai_cfg["effort"]
+    else:
+        payload["max_tokens"] = 16000
+        payload["temperature"] = 0.7
+
+    try:
+        r = requests.post(
+            "https://api.openai.com/v1/chat/completions",
+            headers={"Authorization": f"Bearer {ai_cfg['api_key']}", "Content-Type": "application/json"},
+            json=payload,
+            timeout=120,
+        )
+    except requests.RequestException as e:
+        raise AIError(f"OpenAI 네트워크 오류: {e}") from e
+
+    if not r.ok:
+        try:
+            err_msg = r.json().get("error", {}).get("message") or r.text
+        except ValueError:
+            err_msg = r.text
+        if r.status_code == 401:
+            raise AIError("OpenAI API 키가 올바르지 않습니다. config.yaml 의 ai.api_key 를 확인하세요.")
+        if r.status_code == 403:
+            raise AIError(f"이 OpenAI API 키로는 해당 모델/기능을 쓸 수 없습니다: {err_msg}")
+        if r.status_code == 429:
+            raise AIError(f"OpenAI 요청 한도(또는 크레딧 부족)입니다: {err_msg}")
+        raise AIError(f"OpenAI API 오류({r.status_code}): {err_msg}")
+
+    body = r.json()
+    choice = (body.get("choices") or [{}])[0]
+    finish = choice.get("finish_reason")
+    if finish == "content_filter":
+        raise AIError("OpenAI 콘텐츠 정책에 의해 작성이 차단되었습니다. 주제나 표현을 바꿔 보세요.")
+    if finish == "length":
+        raise AIError("응답이 길이 제한에서 잘렸습니다. 분량을 줄여 다시 시도하세요.")
+    msg = choice.get("message") or {}
+    if msg.get("refusal"):
+        raise AIError(f"AI가 작성을 거절했습니다: {msg['refusal']}")
+    text = msg.get("content") or ""
+    u = body.get("usage") or {}
+    usage = {"input": int(u.get("prompt_tokens") or 0), "output": int(u.get("completion_tokens") or 0)}
+    return text, usage, str(body.get("model") or model)
+
+
+def generate_text(prompt: str, ai_cfg: dict | None = None) -> str:
+    """일반 텍스트 응답 생성 (제목 뒷말 목록 등 비JSON 출력용)."""
+    if not prompt.strip():
+        raise AIError("프롬프트를 입력하세요.")
+    ai_cfg = ai_cfg or load_ai_config()
+    if not ai_cfg["api_key"]:
+        raise AIError("API 키가 없습니다. config.yaml 의 ai.api_key 를 확인하세요.")
+    model = ai_cfg["model"]
+    if ai_cfg.get("provider") == "openai":
+        if str(model).lower().startswith("claude-"):
+            raise AIError(f"OpenAI API 키가 설정되었지만 model 이 '{model}' 입니다.")
+        is_reasoning = bool(re.match(r"^(o1|o3|o4|gpt-5)", str(model).lower()))
+        payload = {"model": model, "messages": [{"role": "user", "content": prompt}]}
+        if is_reasoning:
+            payload["max_completion_tokens"] = 4096
+            payload["reasoning_effort"] = ai_cfg["effort"]
+        else:
+            payload["max_tokens"] = 4096
+            payload["temperature"] = 0.8
+        try:
+            r = requests.post(
+                "https://api.openai.com/v1/chat/completions",
+                headers={"Authorization": f"Bearer {ai_cfg['api_key']}", "Content-Type": "application/json"},
+                json=payload,
+                timeout=90,
+            )
+        except requests.RequestException as e:
+            raise AIError(f"OpenAI 네트워크 오류: {e}") from e
+        if not r.ok:
+            raise AIError(f"OpenAI API 오류({r.status_code}): {r.text}")
+        return ((r.json().get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+
+    client = make_client(ai_cfg)
+    try:
+        resp = client.messages.create(
+            model=model,
+            max_tokens=4096,
+            messages=[{"role": "user", "content": prompt}],
+        )
+        return next((b.text for b in resp.content if b.type == "text"), "")
+    except Exception as e:
+        raise _friendly(e) from e
+
+
+DEFAULT_STAGE1_PROMPT = """씨드 키워드: {메인키워드}
+생성 개수: {개수}
+금지어: {금지어}
+
+너는 네이버 블로그 SEO 전문가다.
+"{메인키워드}"로 검색하는 사람들이 실제로 찾는 서로 다른 세부 주제의 롱테일 키워드 조합을 {개수}개 만들어라.
+- 각 줄은 "{메인키워드}"로 시작하고, 뒤에 세부 검색 키워드 2~4개를 조사 없이 공백으로 나열한다.
+  예시:
+  음주운전 행정심판 기간 면허취소 인용 비용
+  음주운전 이의신청 면허취소 기간 생계형 운전자 면허구제
+  음주운전 초범 처벌 벌금 면허취소 혈중알콜농도
+- 각 줄은 서로 다른 세부 주제로 겹치지 않게 구성한다.
+- 금지어({금지어})는 절대 포함하지 않는다.
+- 출력은 롱테일 키워드만 한 줄에 하나씩 출력한다. 번호나 설명은 쓰지 않는다."""
+
+DEFAULT_STAGE2_PROMPT = """아래 각 롱테일 키워드 묶음 뒤에 자연스럽게 이어 붙일 "뒷말"만 각각 작성하라.
+
+[키워드 목록]
+{키워드목록}
+
+[이미 발행한 뒷말 (겹치지 않게 피할 것)]
+{기존뒷말}
+
+[규칙]
+- 금지어: {금지어} (절대 사용 금지)
+- 뒷말은 앞 키워드를 검색한 사람이 다음으로 궁금해할 이야기여야 하며, 키워드와 이어 읽으면 자연스러운 한 문장이 되어야 한다.
+  예시: "은 어떤 자료를 볼까", "초기에 살필 증거와 절차", "판단에 중요한 자료와 대응 시점", "는 처벌에 어떤 영향을 줄까"
+- 뒷말에는 앞 키워드에 있는 단어와 숫자를 쓰지 않고, 첫 단어는 앞 키워드에 없는 말로 시작한다.
+- 모든 뒷말은 서로 다른 단어로 시작하고, 이미 발행한 뒷말과 겹치지 않게 쓴다.
+- 장담(무조건, 반드시, 100%) 표현은 쓰지 않는다.
+- 출력은 입력된 키워드 목록 순서에 맞춰 "뒷말만" 번호(1. 2. ...)와 함께 한 줄에 하나씩 출력한다. 앞 키워드는 반복하지 않는다."""
+
+
+def _clean_line(s: str) -> str:
+    return re.sub(r"^\s*(?:\d+[.)]\s*|[-•*]\s*)", "", s).strip().strip('"\'')
+
+
+def _has_forbidden(text: str, forbidden: list[str]) -> bool:
+    low = text.lower()
+    return any(w.lower() in low for w in forbidden if w)
+
+
+def _valid_suffix(kw_line: str, suffix: str, forbidden: list[str], seen_suffixes: set[str], seen_starts: set[str]) -> bool:
+    if not suffix or _has_forbidden(suffix, forbidden):
+        return False
+    norm = re.sub(r"\s+", " ", suffix).strip()
+    if norm in seen_suffixes:
+        return False
+    first_word = norm.split()[0]
+    if re.search(r"\d", first_word):
+        return False
+    kw_words = {w.lower() for w in kw_line.split()}
+    if first_word.lower() in kw_words or first_word.lower() in seen_starts:
+        return False
+    return True
+
+
+def generate_longtail_titles(
+    main_kw: str,
+    count: int,
+    forbidden: list[str] | None = None,
+    used_suffixes: list[str] | None = None,
+    custom_longtails: list[str] | None = None,
+    stage1_prompt: str = DEFAULT_STAGE1_PROMPT,
+    stage2_prompt: str = DEFAULT_STAGE2_PROMPT,
+    ai_cfg: dict | None = None,
+) -> list[dict]:
+    """2단계 롱테일 제목 생성 + 금지어/중복 필터링.
+
+    반환: [{"full": 전체제목, "kw": 앞키워드, "suffix": 뒷말}, ...]
+    """
+    ai_cfg = ai_cfg or load_ai_config()
+    forb = [w.strip() for w in (forbidden or []) if w.strip()]
+    used = {re.sub(r"\s+", " ", s).strip() for s in (used_suffixes or []) if s.strip()}
+
+    # 1단계: 롱테일 키워드 묶음 확보 (직접 입력 우선, 없으면 AI 자동 생성)
+    kw_lines: list[str] = []
+    for line in (custom_longtails or []):
+        c = _clean_line(line)
+        if c and not _has_forbidden(c, forb) and c not in kw_lines:
+            kw_lines.append(c)
+
+    if not kw_lines:
+        if not main_kw.strip():
+            raise AIError("메인키워드 또는 롱테일 키워드 목록을 입력하세요.")
+        ask_cnt = max(count + 3, int(count * 1.4))
+        p1 = (
+            (stage1_prompt or DEFAULT_STAGE1_PROMPT)
+            .replace("{메인키워드}", main_kw.strip())
+            .replace("{개수}", str(ask_cnt))
+            .replace("{금지어}", ", ".join(forb) or "(없음)")
+        )
+        raw1 = generate_text(p1, ai_cfg)
+        for line in raw1.splitlines():
+            c = _clean_line(line)
+            if not c or _has_forbidden(c, forb):
+                continue
+            if main_kw.strip() and not c.startswith(main_kw.strip()):
+                c = f"{main_kw.strip()} {c}"
+            if c not in kw_lines:
+                kw_lines.append(c)
+
+    kw_lines = kw_lines[:count]
+    if not kw_lines:
+        raise AIError("유효한 롱테일 키워드를 생성하지 못했습니다. 금지어나 프롬프트를 확인하세요.")
+
+    # 2단계: 각 키워드 묶음에 대한 뒷말 생성 + 필터링 (부족분 1회 재요청)
+    results: dict[int, dict] = {}
+    seen_suffixes = set(used)
+    seen_starts: set[str] = set()
+
+    def _run_stage2(indices: list[int]):
+        numbered = "\n".join(f"{pos + 1}. {kw_lines[idx]}" for pos, idx in enumerate(indices))
+        used_text = "\n".join(sorted(seen_suffixes)) if seen_suffixes else "(없음)"
+        p2 = (
+            (stage2_prompt or DEFAULT_STAGE2_PROMPT)
+            .replace("{키워드목록}", numbered)
+            .replace("{기존뒷말}", used_text)
+            .replace("{금지어}", ", ".join(forb) or "(없음)")
+        )
+        raw2 = generate_text(p2, ai_cfg)
+        parsed: dict[int, str] = {}
+        fallback_seq = []
+        for l in raw2.splitlines():
+            m = re.match(r"^\s*(\d+)[.)]\s*(.+)$", l)
+            if m:
+                parsed[int(m.group(1)) - 1] = m.group(2).strip().strip('"\'')
+            elif l.strip():
+                fallback_seq.append(_clean_line(l))
+
+        for pos, idx in enumerate(indices):
+            kw = kw_lines[idx]
+            suf = parsed.get(pos) or (fallback_seq[pos] if pos < len(fallback_seq) else "")
+            if suf.startswith(kw):
+                suf = suf[len(kw):].strip()
+            if _valid_suffix(kw, suf, forb, seen_suffixes, seen_starts):
+                norm = re.sub(r"\s+", " ", suf).strip()
+                seen_suffixes.add(norm)
+                seen_starts.add(norm.split()[0].lower())
+                results[idx] = {"full": f"{kw} {norm}", "kw": kw, "suffix": norm}
+
+    _run_stage2(list(range(len(kw_lines))))
+    missing = [i for i in range(len(kw_lines)) if i not in results]
+    if missing:
+        _run_stage2(missing)
+
+    return [results[i] for i in sorted(results)]
 
 
 def _call(client, ai_cfg: dict, messages: list[dict], use_fallback: bool, system: str = SYSTEM_PREDICT):
@@ -299,9 +640,9 @@ def length_problems(r: dict, platforms, naver_chars: int, ig_chars: int, threads
     return out
 
 
-def generate(topic: str, prompt: str, tone: dict, platforms, naver_chars: int = 1500, ig_chars: int = 300,
+def generate(topic: str, prompt: str, tone: dict | None, platforms, naver_chars: int = 5500, ig_chars: int = 300,
              keywords: str = "", use_images: bool = True, client=None, ai_cfg: dict | None = None,
-             mode: str = DEFAULT_MODE, threads_chars: int = 300) -> dict:
+             mode: str = DEFAULT_MODE, threads_chars: int = 300, custom_system: str = "") -> dict:
     """결과: {title, naver_body, instagram_caption, notes, unverified, warnings, usage, model}. 실패 시 AIError."""
     import anthropic
     if not prompt.strip():
@@ -310,7 +651,8 @@ def generate(topic: str, prompt: str, tone: dict, platforms, naver_chars: int = 
         raise AIError("작성할 플랫폼을 하나 이상 선택하세요.")
     if mode not in MODES:
         raise AIError(f"알 수 없는 작성 방식: {mode}")
-    system = MODES[mode]["system"]
+    system = (f"{custom_system.strip()}\n\n{SYSTEM_CUSTOM_SUFFIX}" if custom_system and custom_system.strip()
+              else MODES[mode]["system"])
     ai_cfg = ai_cfg or load_ai_config()
     client = client or make_client(ai_cfg)
 
@@ -321,30 +663,40 @@ def generate(topic: str, prompt: str, tone: dict, platforms, naver_chars: int = 
     use_fallback = bool(ai_cfg.get("use_fallback", True))
     usage = {"input": 0, "output": 0}
 
+    provider = ai_cfg.get("provider", "anthropic")
     for attempt in range(2):
-        try:
+        if provider == "openai":
+            text, step_usage, used_model = _call_openai(ai_cfg, messages, system)
+            usage["input"] += step_usage["input"]
+            usage["output"] += step_usage["output"]
+            assistant_content = text
+        else:
             try:
-                resp = _call(client, ai_cfg, messages, use_fallback, system)
-            except anthropic.BadRequestError as e:
-                if use_fallback and "fallback" in str(e).lower():
-                    use_fallback = False  # 이 계정/환경이 폴백 파라미터를 거부하면 끄고 재시도
-                    resp = _call(client, ai_cfg, messages, False, system)
-                    warnings.append("자동 폴백을 지원하지 않아 끄고 실행했습니다")
-                else:
-                    raise
-        except AIError:
-            raise
-        except Exception as e:
-            raise _friendly(e) from e
+                try:
+                    resp = _call(client, ai_cfg, messages, use_fallback, system)
+                except anthropic.BadRequestError as e:
+                    if use_fallback and "fallback" in str(e).lower():
+                        use_fallback = False  # 이 계정/환경이 폴백 파라미터를 거부하면 끄고 재시도
+                        resp = _call(client, ai_cfg, messages, False, system)
+                        warnings.append("자동 폴백을 지원하지 않아 끄고 실행했습니다")
+                    else:
+                        raise
+            except AIError:
+                raise
+            except Exception as e:
+                raise _friendly(e) from e
 
-        usage["input"] += getattr(resp.usage, "input_tokens", 0) or 0
-        usage["output"] += getattr(resp.usage, "output_tokens", 0) or 0
-        if resp.stop_reason == "refusal":
-            cat = getattr(getattr(resp, "stop_details", None), "category", None)
-            raise AIError(f"AI가 이 요청에 대한 작성을 거절했습니다{f' ({cat})' if cat else ''}. 주제나 표현을 바꿔 보세요.")
-        if resp.stop_reason == "max_tokens":
-            raise AIError("응답이 길이 제한에서 잘렸습니다. 분량을 줄여 다시 시도하세요.")
-        text = next((b.text for b in resp.content if b.type == "text"), "")
+            usage["input"] += getattr(resp.usage, "input_tokens", 0) or 0
+            usage["output"] += getattr(resp.usage, "output_tokens", 0) or 0
+            if resp.stop_reason == "refusal":
+                cat = getattr(getattr(resp, "stop_details", None), "category", None)
+                raise AIError(f"AI가 이 요청에 대한 작성을 거절했습니다{f' ({cat})' if cat else ''}. 주제나 표현을 바꿔 보세요.")
+            if resp.stop_reason == "max_tokens":
+                raise AIError("응답이 길이 제한에서 잘렸습니다. 분량을 줄여 다시 시도하세요.")
+            text = next((b.text for b in resp.content if b.type == "text"), "")
+            used_model = getattr(resp, "model", ai_cfg["model"])
+            assistant_content = resp.content
+
         try:
             data = json.loads(text)
         except ValueError as e:
@@ -359,11 +711,11 @@ def generate(topic: str, prompt: str, tone: dict, platforms, naver_chars: int = 
                 warnings += [f"확인 필요: {p}" for p in problems]
             result["warnings"] = warnings
             result["usage"] = usage
-            result["model"] = getattr(resp, "model", ai_cfg["model"])
+            result["model"] = used_model
             return result
         # 한 번만 자동 수정 요청 (같은 대화에 이어서)
         messages = messages + [
-            {"role": "assistant", "content": resp.content},
+            {"role": "assistant", "content": assistant_content},
             {"role": "user", "content": "다음 문제를 고쳐서 같은 형식으로 다시 작성하세요: " + "; ".join(problems)},
         ]
     raise AIError("생성에 실패했습니다.")  # 도달하지 않음

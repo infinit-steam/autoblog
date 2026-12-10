@@ -11,7 +11,7 @@ import random
 import re
 import time
 
-from common import PACE, IMAGE_EXT, VIDEO_EXT, human_pause, resolve_media
+from common import PACE, IMAGE_EXT, VIDEO_EXT, human_pause, resolve_media, type_text
 
 NAME = "threads"
 LOGIN_URL = "https://www.threads.com/login"
@@ -66,7 +66,7 @@ def _validate(text: str, files) -> bool:
 
 def _open_composer(page):
     page.goto("https://www.threads.com/", wait_until="domcontentloaded")
-    page.wait_for_timeout(3000)
+    human_pause(0.8, 1.5)
     for _ in range(2):  # 안내 말풍선/알림 팝업 닫기 (있을 때만)
         b = page.get_by_role("button", name=TXT["later"])
         if b.count() and b.first.is_visible():
@@ -86,7 +86,7 @@ def _type_text(page, dlg, text: str):
         if i:
             page.keyboard.press("Enter")
         if line:
-            page.keyboard.type(line, delay=random.randint(*PACE["body_delay"]))
+            type_text(page, line, PACE["body_delay"])
     human_pause(1, 2)
 
 

@@ -42,7 +42,19 @@ def normalize_image_markers(body: str) -> str:
 
 
 def human_pause(a=0.4, b=1.2):
-    time.sleep(random.uniform(a, b) * PACE["pause_scale"])
+    scale = PACE["pause_scale"]
+    if scale <= 0:
+        return
+    time.sleep(random.uniform(a, b) * scale)
+
+
+def type_text(page, text: str, delay_range: tuple[int, int]):
+    """delay 상한이 0 이하이면 한 번에 입력(insert_text), 아니면 글자마다 지연 입력."""
+    lo, hi = delay_range
+    if hi <= 0:
+        page.keyboard.insert_text(text)
+    else:
+        page.keyboard.type(text, delay=random.randint(lo, hi))
 
 
 def resolve_path(path: str, base_dir=None) -> Path:

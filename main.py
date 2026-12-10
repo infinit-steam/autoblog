@@ -44,6 +44,11 @@ def main():
             raise SystemExit(f"config.yaml 에 없는 계정입니다: {name}  (등록된 계정: {', '.join(accts)})")
         return accts[name]
 
+    def _where(a: dict) -> str:
+        if (cfg.get("browser") or "chrome").lower() == "chrome":
+            return f"프로필 폴더: {profile_dir(cfg, a)}"
+        return f"Dolphin 프로필 ID: {a.get('profile_id', '')}"
+
     if args.check_login:
         a, plat = need_account(args.check_login), platforms.get(args.platform)
         info = ""
@@ -57,18 +62,17 @@ def main():
         print(f"{plat.NAME}: {'LOGGED_IN' if ok else 'NOT_LOGGED_IN'}", flush=True)
         if info:
             print(info, flush=True)
-        if (cfg.get("browser") or "chrome") == "chrome":
-            print(f"(계정 '{a['name']}', 프로필 폴더: {profile_dir(cfg, a)})", flush=True)
+        print(f"(계정 '{a['name']}', {_where(a)})", flush=True)
         raise SystemExit(0 if ok else 3)
 
     if args.login_only:
         a = need_account(args.login_only)
         plat = platforms.get(args.platform)
-        with open_browser(cfg, a) as page:
+        login_cfg = {**cfg, "dolphin": {**(cfg.get("dolphin") or {}), "headless": False}}
+        with open_browser(login_cfg, a) as page:
             page.goto(plat.LOGIN_URL)
             print(f"\n[{plat.NAME}] 열린 브라우저에서 계정 '{a['name']}' 로 로그인하세요.", flush=True)
-            if (cfg.get("browser") or "chrome") == "chrome":
-                print(f"(로그인 정보는 이 폴더에 저장됩니다: {profile_dir(cfg, a)})", flush=True)
+            print(f"(로그인 정보는 이 위치에 저장됩니다: {_where(a)})", flush=True)
             print("('로그인 상태 유지' 체크, 보안 확인이 나오면 끝까지 완료)", flush=True)
             try:
                 input("로그인이 끝났으면 이 창에서 Enter 를 누르세요... ")
@@ -148,9 +152,8 @@ def main():
             browsed = True
             with open_browser(cfg, a) as page:
                 if not plat.is_logged_in(page):
-                    where = f", 프로필 폴더: {profile_dir(cfg, a)}" if (cfg.get("browser") or "chrome") == "chrome" else ""
                     raise RuntimeError(
-                        f"{plat.NAME} 로그아웃 상태입니다 (계정 '{a['name']}'{where}). "
+                        f"{plat.NAME} 로그아웃 상태입니다 (계정 '{a['name']}', {_where(a)}). "
                         f"login.bat 에서 계정 이름을 '{a['name']}' 로 입력해 {plat.NAME} 에 로그인하세요. "
                         f"로그인 후 'is logged in' 이 확인되어야 합니다. 이 프로그램을 실행한 폴더와 login.bat 을 실행한 폴더가 같은지도 확인하세요")
                 human.browse(page, hcfg)  # 게시 전 스크롤/둘러보기

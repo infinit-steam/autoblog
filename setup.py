@@ -28,7 +28,7 @@ def main():
 
     print("\n== 3) 계정 설정 ==")
     n = int(ask("계정 수", "2"))
-    lines = ["dolphin:", f'  local_api: "{api}"', f'  token: "{token}"', "", "accounts:"]
+    lines = ["browser: dolphin", "", "dolphin:", f'  local_api: "{api}"', f'  token: "{token}"', "  headless: false", "", "accounts:"]
     for i in range(1, n + 1):
         name = ask(f"[{i}] 계정 이름", f"acc{i}")
         pid = ask(f"[{i}] Dolphin 프로필 ID")

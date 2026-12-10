@@ -17,6 +17,7 @@ import yaml
 from PIL import Image
 
 import ai_writer
+import image_mutator
 import queue_store
 import topics
 from common import IMAGE_EXT, VIDEO_EXT
@@ -187,7 +188,7 @@ class AIPanel(ctk.CTkFrame):
         ctk.CTkLabel(r3, text="키워드", font=FONT, width=60, anchor="w").pack(side="left")
         self.keywords = ctk.CTkEntry(r3, font=FONT, placeholder_text="쉼표로 구분 (선택)")
         self.keywords.pack(side="left", fill="x", expand=True)
-        self.naver_len.insert(0, "1500")  # 주제 선택 전에도 빈 칸이 되지 않게 기본값
+        self.naver_len.insert(0, "5500")  # 주제 선택 전에도 빈 칸이 되지 않게 기본값
         self.ig_len.insert(0, "300")
         self.th_len.insert(0, "300")
 
@@ -211,6 +212,8 @@ class AIPanel(ctk.CTkFrame):
         self.gen_btn.pack(side="left")
         self.undo_btn = ctk.CTkButton(r5, text="되돌리기", width=90, font=FONT, state="disabled", command=self.undo)
         self.undo_btn.pack(side="left", padx=8)
+        ctk.CTkButton(r5, text="⚡ 여러 글 일괄 생성", width=140, font=FONT, fg_color="#1f6aa5",
+                      command=self.open_batch_dialog).pack(side="left", padx=(0, 8))
         self.prog = ctk.CTkProgressBar(r5, mode="indeterminate", width=140)
         self.state_lbl = ctk.CTkLabel(r5, text="", font=FONT, text_color="#555")
         self.state_lbl.pack(side="left", padx=8)
@@ -252,7 +255,7 @@ class AIPanel(ctk.CTkFrame):
         self.tone.configure(values=tones)
         self.tone.set(s.get("tone") if s.get("tone") in tones else tones[0])
         self.mode.set(ai_writer.MODES.get(s.get("mode"), ai_writer.MODES[ai_writer.DEFAULT_MODE])["label"])
-        for e, v, d in ((self.naver_len, s.get("naver_len"), "1500"), (self.ig_len, s.get("ig_len"), "300"),
+        for e, v, d in ((self.naver_len, s.get("naver_len"), "5500"), (self.ig_len, s.get("ig_len"), "300"),
                         (self.th_len, s.get("th_len"), "300")):
             e.delete(0, "end")
             e.insert(0, v or d)
@@ -267,7 +270,7 @@ class AIPanel(ctk.CTkFrame):
         sent = min(n, ai_writer.load_ai_config()["max_images"])
         self.img_cb.configure(text=f"사진 참고 ({n}장)")
         extra = f" · 앞의 {sent}장만 전송" if n > sent else ""
-        self.img_lbl.configure(text=f"※ 사진이 Anthropic API 로 전송됩니다{extra}" if n else "")
+        self.img_lbl.configure(text=f"※ 사진이 AI API 로 전송됩니다{extra}" if n else "")
         if reset_check:
             self.v_img.set(n > 0)
         elif n == 0:
@@ -292,7 +295,7 @@ class AIPanel(ctk.CTkFrame):
             return
         plats = [p for p, v in (("naver", self.v_naver), ("instagram", self.v_ig), ("threads", self.v_th)) if v.get()]
         try:
-            n_len, i_len = int(self.naver_len.get() or 1500), int(self.ig_len.get() or 300)
+            n_len, i_len = int(self.naver_len.get() or 5500), int(self.ig_len.get() or 300)
             t_len = int(self.th_len.get() or 300)
         except ValueError:
             showerror("분량", "분량은 숫자로 입력하세요.")
@@ -312,7 +315,7 @@ class AIPanel(ctk.CTkFrame):
         self.gen_btn.configure(state="disabled", text="생성 중…")
         self.prog.pack(side="left", padx=(10, 0), before=self.state_lbl)
         self.prog.start()
-        self.state_lbl.configure(text="Claude 가 작성하는 중입니다 (30초~1분 이상 걸릴 수 있음)", text_color="#555")
+        self.state_lbl.configure(text="AI 가 작성하는 중입니다 (보통 수 초~30초 걸립니다)", text_color="#555")
         self.res.set("로그")
         self._out("\n[시작] 생성 요청을 보냈습니다…\n")
         threading.Thread(target=self._worker, args=(args,), daemon=True).start()
@@ -397,6 +400,9 @@ class AIPanel(ctk.CTkFrame):
         self.backup = None
         self.undo_btn.configure(state="disabled")
         self._out("\n[되돌림] 생성 이전 내용으로 복구했습니다.\n")
+
+    def open_batch_dialog(self):
+        self.ed.app.tabs.set("일괄 생성")
 
     # ---- 말투 프리셋 편집 ----
     def edit_presets(self):
@@ -680,6 +686,668 @@ class Editor(ctk.CTkFrame):
                       command=ok).pack(pady=20)
 
 
+# ---------------------------------------------------------------- 일괄 생성 (커스텀 카테고리)
+class BatchTab(ctk.CTkFrame):
+    """카테고리별 커스텀 프롬프트로 여러 글을 병렬 생성하고 대기열 등록·연속 발행까지 처리."""
+
+    CATS_PATH = ROOT / "batch_categories.json"
+    DEFAULT_FORBIDDEN = "변호사, 대리, 무조건, 반드시, 100%"
+
+    def __init__(self, master, app):
+        super().__init__(master, fg_color="transparent")
+        self.app = app
+        self.q = queue.Queue()
+        self.tq = queue.Queue()
+        self.running = False
+        self.title_busy = False
+        self.categories = self._load_categories()
+        self.current_cat = self.categories[0]["name"]
+        self.stage1_prompt = ai_writer.DEFAULT_STAGE1_PROMPT
+        self.stage2_prompt = ai_writer.DEFAULT_STAGE2_PROMPT
+        self.forbidden_words = self.DEFAULT_FORBIDDEN
+        self.custom_longtails: list[str] = []
+        self.used_suffixes: list[str] = []
+        self.last_suffix_map: dict[str, str] = {}
+        self.last_kw_map: dict[str, str] = {}
+
+        # 1) 상단 카테고리 바
+        cbar = ctk.CTkFrame(self, fg_color="transparent")
+        cbar.pack(fill="x", pady=(0, 4))
+        ctk.CTkLabel(cbar, text="카테고리", font=("맑은 고딕", 13, "bold")).pack(side="left")
+        self.cat_menu = ctk.CTkOptionMenu(
+            cbar, values=[c["name"] for c in self.categories], width=200, font=FONT, command=self.select_category)
+        self.cat_menu.pack(side="left", padx=8)
+        ctk.CTkButton(cbar, text="카테고리 저장", width=100, font=FONT, command=self.save_category).pack(side="left", padx=3)
+        ctk.CTkButton(cbar, text="＋ 새 카테고리", width=105, font=FONT, fg_color="#1f6aa5",
+                      command=self.new_category).pack(side="left", padx=3)
+        ctk.CTkButton(cbar, text="삭제", width=60, font=FONT, fg_color="#c0392b", hover_color="#992d22",
+                      command=self.delete_category).pack(side="left", padx=3)
+        self.v_custom_sys = tk.BooleanVar(value=True)
+        ctk.CTkCheckBox(cbar, text="내 프롬프트를 최우선 적용 (기본 규칙 무시)", variable=self.v_custom_sys,
+                        font=FONT).pack(side="right")
+
+        # 1-1) 롱테일 제목 자동 생성 바 (2단계 생성 + 금지어/중복 필터)
+        tbar = ctk.CTkFrame(self, fg_color="transparent")
+        tbar.pack(fill="x", pady=(0, 6))
+        ctk.CTkLabel(tbar, text="메인키워드", font=FONT).pack(side="left")
+        self.main_kw_entry = ctk.CTkEntry(tbar, width=160, font=FONT, placeholder_text="예: 음주운전")
+        self.main_kw_entry.pack(side="left", padx=(6, 10))
+        ctk.CTkLabel(tbar, text="개수", font=FONT).pack(side="left")
+        self.title_cnt_entry = ctk.CTkEntry(tbar, width=48, font=FONT)
+        self.title_cnt_entry.pack(side="left", padx=(4, 8))
+        self.gen_titles_btn = ctk.CTkButton(tbar, text="✨ 롱테일 제목 생성", width=145, font=FONT,
+                                            fg_color="#1f6aa5", command=self.generate_titles)
+        self.gen_titles_btn.pack(side="left", padx=(0, 6))
+        self.title_cfg_btn = ctk.CTkButton(tbar, text="롱테일 설정 · 키워드목록 · 기존뒷말 (0)", width=260, font=FONT,
+                                           fg_color="#555", hover_color="#333", command=self.edit_title_settings)
+        self.title_cfg_btn.pack(side="left")
+
+        # 2) 중단 2열: 왼쪽 = 커스텀 프롬프트 지침 / 오른쪽 = 주제 목록
+        mid = ctk.CTkFrame(self, fg_color="transparent")
+        mid.pack(fill="both", expand=True, pady=(0, 6))
+        mid.grid_columnconfigure(0, weight=1)
+        mid.grid_columnconfigure(1, weight=1)
+        mid.grid_rowconfigure(1, weight=1)
+
+        ctk.CTkLabel(mid, text="본문 프롬프트 (모든 글에 공통 적용되는 본문 작성 지침)",
+                     font=FONT, anchor="w").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        r_hdr = ctk.CTkFrame(mid, fg_color="transparent")
+        r_hdr.grid(row=0, column=1, sticky="ew")
+        ctk.CTkLabel(r_hdr, text="제목 프롬프트 (한 줄 = 글 1개)", font=FONT, anchor="w").pack(side="left")
+        self.v_keep_title = tk.BooleanVar(value=False)
+        ctk.CTkCheckBox(r_hdr, text="입력한 제목 그대로 사용", variable=self.v_keep_title,
+                        font=("맑은 고딕", 12)).pack(side="right")
+
+        self.prompt_box = ctk.CTkTextbox(mid, font=FONT, wrap="word", height=180)
+        self.prompt_box.grid(row=1, column=0, sticky="nsew", padx=(0, 8), pady=(2, 0))
+        self.topics_box = ctk.CTkTextbox(mid, font=FONT, wrap="word", height=180)
+        self.topics_box.grid(row=1, column=1, sticky="nsew", pady=(2, 0))
+
+        # 3) 옵션 줄 1: 플랫폼 / 분량 / 제목 기반 본문 연동
+        r1 = ctk.CTkFrame(self, fg_color="transparent")
+        r1.pack(fill="x", pady=3)
+        self.v_naver = tk.BooleanVar(value=True)
+        self.v_ig = tk.BooleanVar(value=False)
+        self.v_th = tk.BooleanVar(value=False)
+        ctk.CTkLabel(r1, text="플랫폼", font=FONT).pack(side="left")
+        ctk.CTkCheckBox(r1, text="네이버", variable=self.v_naver, font=FONT, width=70).pack(side="left", padx=(8, 4))
+        ctk.CTkCheckBox(r1, text="인스타", variable=self.v_ig, font=FONT, width=70).pack(side="left", padx=4)
+        ctk.CTkCheckBox(r1, text="스레드", variable=self.v_th, font=FONT, width=70).pack(side="left", padx=(4, 14))
+        ctk.CTkLabel(r1, text="네이버 분량", font=FONT).pack(side="left")
+        self.len_entry = ctk.CTkEntry(r1, width=65, font=FONT)
+        self.len_entry.pack(side="left", padx=(4, 2))
+        ctk.CTkLabel(r1, text="자", font=FONT).pack(side="left", padx=(0, 14))
+        self.v_title_sync = tk.BooleanVar(value=True)
+        ctk.CTkCheckBox(r1, text="제목 키워드·주제에 비례해 본문 자동 구성", variable=self.v_title_sync,
+                        font=FONT).pack(side="left")
+
+        # 4) 옵션 줄 2: 사진 폴더(1번~순서대로) / 장수 / RGB 변형
+        r2 = ctk.CTkFrame(self, fg_color="transparent")
+        r2.pack(fill="x", pady=3)
+        ctk.CTkLabel(r2, text="사진 폴더 (번호순)", font=FONT).pack(side="left")
+        self.img_dir_var = tk.StringVar()
+        ctk.CTkEntry(r2, textvariable=self.img_dir_var, font=FONT,
+                     placeholder_text="폴더의 사진을 1번부터 순서대로 배치").pack(side="left", fill="x", expand=True, padx=6)
+        ctk.CTkButton(r2, text="폴더 선택…", width=85, font=FONT, command=self._pick_img_dir).pack(side="left", padx=(0, 8))
+        ctk.CTkLabel(r2, text="글당 장수", font=FONT).pack(side="left")
+        self.img_cnt_entry = ctk.CTkEntry(r2, width=48, font=FONT)
+        self.img_cnt_entry.pack(side="left", padx=(4, 10))
+        self.v_mutate = tk.BooleanVar(value=True)
+        ctk.CTkCheckBox(r2, text="사진 RGB 변형", variable=self.v_mutate, font=FONT).pack(side="left")
+
+        # 4-1) 사진 1~7번별 링크 입력칸 (2열 그리드)
+        r2b = ctk.CTkFrame(self, fg_color="transparent")
+        r2b.pack(fill="x", pady=(2, 4))
+        r2b.grid_columnconfigure(1, weight=1)
+        r2b.grid_columnconfigure(3, weight=1)
+        self.link_entries = []
+        for idx in range(7):
+            col_pair = 0 if idx < 4 else 1
+            row_idx = idx if idx < 4 else idx - 4
+            c_lbl = col_pair * 2
+            c_ent = c_lbl + 1
+            ctk.CTkLabel(r2b, text=f"{idx + 1}번 사진 링크", font=("맑은 고딕", 12), width=82, anchor="w").grid(
+                row=row_idx, column=c_lbl, sticky="w", padx=(0 if col_pair == 0 else 12, 4), pady=2)
+            ent = ctk.CTkEntry(r2b, font=("맑은 고딕", 12), height=26,
+                               placeholder_text=f"{idx + 1}번 사진에 넣을 URL (선택)")
+            ent.grid(row=row_idx, column=c_ent, sticky="ew", pady=2)
+            self.link_entries.append(ent)
+
+        def copy_first_link():
+            v = self.link_entries[0].get().strip()
+            for e in self.link_entries[1:]:
+                e.delete(0, "end")
+                if v:
+                    e.insert(0, v)
+
+        ctk.CTkButton(r2b, text="1번 링크 전체 적용", width=130, height=26, font=("맑은 고딕", 12),
+                      fg_color="#555", hover_color="#333", command=copy_first_link).grid(
+            row=3, column=3, sticky="w", pady=2)
+
+        # 5) 실행 바
+        r3 = ctk.CTkFrame(self, fg_color="transparent")
+        r3.pack(fill="x", pady=(4, 4))
+        accounts = load_accounts()
+        self.v_enq = tk.BooleanVar(value=bool(accounts))
+        ctk.CTkCheckBox(r3, text="대기열 등록", variable=self.v_enq, font=FONT).pack(side="left")
+        self.acc_menu = ctk.CTkOptionMenu(r3, values=accounts or ["(계정 없음)"], width=100, font=FONT)
+        self.acc_menu.pack(side="left", padx=6)
+        self.v_autopub = tk.BooleanVar(value=False)
+        ctk.CTkCheckBox(r3, text="생성 후 바로 네이버 발행 시작", variable=self.v_autopub, font=FONT).pack(side="left", padx=(4, 12))
+        ctk.CTkLabel(r3, text="동시 생성", font=FONT).pack(side="left")
+        self.workers_menu = ctk.CTkOptionMenu(r3, values=["3", "5", "8", "10"], width=65, font=FONT)
+        self.workers_menu.set("5")
+        self.workers_menu.pack(side="left", padx=(4, 10))
+        self.run_btn = ctk.CTkButton(r3, text="⚡ 일괄 생성 시작", font=FONT, fg_color="#2e8b57", hover_color="#236b43",
+                                     command=self.start_batch)
+        self.run_btn.pack(side="left")
+        self.st_lbl = ctk.CTkLabel(r3, text="", font=FONT, text_color="#555")
+        self.st_lbl.pack(side="left", padx=10)
+
+        # 6) 진행 로그
+        self.log = ctk.CTkTextbox(self, font=("Consolas", 12), wrap="word", height=150)
+        self.log.pack(fill="both", expand=False)
+        self.select_category(self.current_cat)
+
+    def _load_categories(self) -> list[dict]:
+        import json
+        try:
+            data = json.loads(self.CATS_PATH.read_text(encoding="utf-8"))
+            cats = [c for c in data if c.get("name")]
+            if cats:
+                return cats
+        except (OSError, ValueError):
+            pass
+        # 기존 guideline.txt / batch_settings.json 이 있으면 기본 카테고리로 이관
+        guide = ""
+        try:
+            guide = (ROOT / "guideline.txt").read_text(encoding="utf-8").strip()
+        except OSError:
+            pass
+        cfg = {}
+        try:
+            cfg = json.loads((ROOT / "batch_settings.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+        default_prompt = guide or (
+            "당신은 네이버 블로그 전문 작가입니다.\n"
+            "- 독자가 읽기 편하게 소제목과 짧은 문단으로 구성하세요.\n"
+            "- 과장되거나 상투적인 AI 문투('~에 대해 알아보겠습니다', '결론적으로')는 피하세요.\n"
+            "- 경험과 실질적인 팁 위주로 자연스럽게 작성하세요."
+        )
+        return [{
+            "name": "기본 네이버 블로그",
+            "prompt": default_prompt,
+            "custom_sys": True,
+            "naver": True, "instagram": False, "threads": False,
+            "naver_len": "5500", "keywords": "",
+            "image_dir": cfg.get("image_dir", ""),
+            "img_count": "7",
+            "image_links": "",
+            "mutate_rgb": True,
+            "auto_publish": bool(cfg.get("auto_publish", False)),
+            "workers": "5",
+        }]
+
+    def _write_categories(self):
+        import json
+        self.CATS_PATH.write_text(json.dumps(self.categories, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    def _collect_form(self, name: str) -> dict:
+        return {
+            "name": name,
+            "prompt": self.prompt_box.get("1.0", "end-1c").strip(),
+            "main_kw": self.main_kw_entry.get().strip(),
+            "title_count": self.title_cnt_entry.get().strip() or "10",
+            "stage1_prompt": self.stage1_prompt,
+            "stage2_prompt": self.stage2_prompt,
+            "forbidden_words": self.forbidden_words,
+            "custom_longtails": list(self.custom_longtails),
+            "used_suffixes": list(self.used_suffixes),
+            "custom_sys": self.v_custom_sys.get(),
+            "keep_title": self.v_keep_title.get(),
+            "naver": self.v_naver.get(),
+            "instagram": self.v_ig.get(),
+            "threads": self.v_th.get(),
+            "naver_len": self.len_entry.get().strip() or "5500",
+            "title_sync": self.v_title_sync.get(),
+            "image_dir": self.img_dir_var.get().strip(),
+            "img_count": self.img_cnt_entry.get().strip() or "0",
+            "image_links": [e.get().strip() for e in self.link_entries],
+            "mutate_rgb": self.v_mutate.get(),
+            "auto_publish": self.v_autopub.get(),
+            "workers": self.workers_menu.get(),
+        }
+
+    def select_category(self, name: str):
+        c = next((x for x in self.categories if x["name"] == name), self.categories[0])
+        self.current_cat = c["name"]
+        self.cat_menu.set(c["name"])
+        self.prompt_box.delete("1.0", "end")
+        self.prompt_box.insert("1.0", c.get("prompt", ""))
+        self.main_kw_entry.delete(0, "end")
+        self.main_kw_entry.insert(0, c.get("main_kw", ""))
+        self.title_cnt_entry.delete(0, "end")
+        self.title_cnt_entry.insert(0, str(c.get("title_count", "10")))
+        self.stage1_prompt = c.get("stage1_prompt") or ai_writer.DEFAULT_STAGE1_PROMPT
+        self.stage2_prompt = c.get("stage2_prompt") or ai_writer.DEFAULT_STAGE2_PROMPT
+        self.forbidden_words = c.get("forbidden_words", self.DEFAULT_FORBIDDEN)
+        self.custom_longtails = [str(s).strip() for s in (c.get("custom_longtails") or []) if str(s).strip()]
+        self.used_suffixes = [str(s).strip() for s in (c.get("used_suffixes") or []) if str(s).strip()]
+        self._refresh_suffix_btn()
+        self.v_custom_sys.set(bool(c.get("custom_sys", True)))
+        self.v_keep_title.set(bool(c.get("keep_title", False)))
+        self.v_naver.set(bool(c.get("naver", True)))
+        self.v_ig.set(bool(c.get("instagram", False)))
+        self.v_th.set(bool(c.get("threads", False)))
+        self.len_entry.delete(0, "end")
+        self.len_entry.insert(0, str(c.get("naver_len", "5500")))
+        self.v_title_sync.set(bool(c.get("title_sync", True)))
+        self.img_dir_var.set(c.get("image_dir", ""))
+        self.img_cnt_entry.delete(0, "end")
+        self.img_cnt_entry.insert(0, str(c.get("img_count", "7")))
+        raw_links = c.get("image_links", [])
+        if isinstance(raw_links, str):
+            raw_links = raw_links.splitlines()
+        for i, ent in enumerate(self.link_entries):
+            ent.delete(0, "end")
+            if i < len(raw_links) and raw_links[i]:
+                ent.insert(0, str(raw_links[i]).strip())
+        self.v_mutate.set(bool(c.get("mutate_rgb", True)))
+        self.v_autopub.set(bool(c.get("auto_publish", False)))
+        w = str(c.get("workers", "5"))
+        self.workers_menu.set(w if w in ("3", "5", "8", "10") else "5")
+
+    def save_category(self, quiet: bool = False):
+        data = self._collect_form(self.current_cat)
+        for i, c in enumerate(self.categories):
+            if c["name"] == self.current_cat:
+                self.categories[i] = data
+                break
+        else:
+            self.categories.append(data)
+        self._write_categories()
+        if not quiet:
+            self.app.status(f"카테고리 '{self.current_cat}' 저장됨")
+
+    def new_category(self):
+        dlg = ctk.CTkInputDialog(text="새 카테고리 이름 (예: 맛집 후기, 제품 리뷰)", title="새 카테고리")
+        name = dlg.get_input()
+        if not name or not name.strip():
+            return
+        name = name.strip()
+        if any(c["name"] == name for c in self.categories):
+            showerror("카테고리", f"이미 있는 카테고리입니다: {name}")
+            return
+        self.categories.append(self._collect_form(name))
+        self._write_categories()
+        self.cat_menu.configure(values=[c["name"] for c in self.categories])
+        self.select_category(name)
+        self.app.status(f"카테고리 '{name}' 추가됨")
+
+    def delete_category(self):
+        if len(self.categories) <= 1:
+            showinfo("카테고리", "최소 1개의 카테고리는 남아 있어야 합니다.")
+            return
+        if not yesno("카테고리 삭제", f"'{self.current_cat}' 카테고리를 삭제할까요?"):
+            return
+        self.categories = [c for c in self.categories if c["name"] != self.current_cat]
+        self._write_categories()
+        self.cat_menu.configure(values=[c["name"] for c in self.categories])
+        self.select_category(self.categories[0]["name"])
+        self.app.status("카테고리를 삭제했습니다")
+
+    def _refresh_suffix_btn(self):
+        kw_tag = f" · 직접키워드 {len(self.custom_longtails)}" if self.custom_longtails else ""
+        self.title_cfg_btn.configure(text=f"롱테일 설정{kw_tag} · 기존뒷말 ({len(self.used_suffixes)})")
+
+    def edit_title_settings(self):
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("롱테일 제목 설정 · 키워드 목록 · 기존 뒷말")
+        dlg.geometry("740x680")
+        dlg.transient(self.winfo_toplevel())
+        dlg.after(100, dlg.grab_set)
+
+        frow = ctk.CTkFrame(dlg, fg_color="transparent")
+        frow.pack(fill="x", padx=16, pady=(12, 6))
+        ctk.CTkLabel(frow, text="금지어 (쉼표 구분)", font=FONT).pack(side="left")
+        forb_entry = ctk.CTkEntry(frow, font=FONT)
+        forb_entry.pack(side="left", fill="x", expand=True, padx=(8, 0))
+        forb_entry.insert(0, self.forbidden_words)
+
+        ctk.CTkLabel(dlg, font=FONT, anchor="w",
+                     text="직접 입력 롱테일 키워드 목록 (선택 · 한 줄에 1개 — 비워 두면 1단계 AI가 자동 생성)").pack(
+            fill="x", padx=16, pady=(2, 2))
+        ck_box = ctk.CTkTextbox(dlg, height=95, font=FONT, wrap="word")
+        ck_box.pack(fill="x", padx=16, pady=(0, 6))
+        if self.custom_longtails:
+            ck_box.insert("1.0", "\n".join(self.custom_longtails))
+
+        ctk.CTkLabel(dlg, font=FONT, anchor="w",
+                     text="1단계 프롬프트 — 세부 롱테일 키워드 생성 ({메인키워드}, {개수}, {금지어})").pack(
+            fill="x", padx=16, pady=(2, 2))
+        s1_box = ctk.CTkTextbox(dlg, height=120, font=FONT, wrap="word")
+        s1_box.pack(fill="x", padx=16, pady=(0, 6))
+        s1_box.insert("1.0", self.stage1_prompt)
+
+        ctk.CTkLabel(dlg, font=FONT, anchor="w",
+                     text="2단계 프롬프트 — 뒷말 생성 ({키워드목록}, {기존뒷말}, {금지어})").pack(
+            fill="x", padx=16, pady=(2, 2))
+        s2_box = ctk.CTkTextbox(dlg, height=130, font=FONT, wrap="word")
+        s2_box.pack(fill="x", padx=16, pady=(0, 6))
+        s2_box.insert("1.0", self.stage2_prompt)
+
+        ctk.CTkLabel(dlg, font=FONT, anchor="w",
+                     text="이미 발행한 제목 뒷말 (한 줄에 1개 — 일괄 생성 성공 시 자동 누적됨)").pack(
+            fill="x", padx=16, pady=(2, 2))
+        sx_box = ctk.CTkTextbox(dlg, height=100, font=FONT, wrap="both")
+        sx_box.pack(fill="both", expand=True, padx=16, pady=(0, 8))
+        if self.used_suffixes:
+            sx_box.insert("1.0", "\n".join(self.used_suffixes))
+
+        bar = ctk.CTkFrame(dlg, fg_color="transparent")
+        bar.pack(fill="x", padx=16, pady=(0, 12))
+
+        def save_dlg():
+            self.forbidden_words = forb_entry.get().strip()
+            self.custom_longtails = [l.strip() for l in ck_box.get("1.0", "end-1c").splitlines() if l.strip()]
+            self.stage1_prompt = s1_box.get("1.0", "end-1c").strip() or ai_writer.DEFAULT_STAGE1_PROMPT
+            self.stage2_prompt = s2_box.get("1.0", "end-1c").strip() or ai_writer.DEFAULT_STAGE2_PROMPT
+            self.used_suffixes = [l.strip() for l in sx_box.get("1.0", "end-1c").splitlines() if l.strip()]
+            self._refresh_suffix_btn()
+            self.save_category(quiet=True)
+            dlg.destroy()
+
+        def reset_prompt():
+            s1_box.delete("1.0", "end")
+            s1_box.insert("1.0", ai_writer.DEFAULT_STAGE1_PROMPT)
+            s2_box.delete("1.0", "end")
+            s2_box.insert("1.0", ai_writer.DEFAULT_STAGE2_PROMPT)
+
+        def clear_suffixes():
+            if yesno("초기화", "기존 뒷말 기록을 모두 비울까요?", parent=dlg):
+                sx_box.delete("1.0", "end")
+
+        ctk.CTkButton(bar, text="저장", width=80, font=FONT, fg_color="#2e8b57", command=save_dlg).pack(side="left")
+        ctk.CTkButton(bar, text="기본 프롬프트 복원", width=140, font=FONT, command=reset_prompt).pack(side="left", padx=8)
+        ctk.CTkButton(bar, text="기존 뒷말 비우기", width=120, font=FONT, fg_color="#c0392b",
+                      hover_color="#992d22", command=clear_suffixes).pack(side="left")
+        ctk.CTkButton(bar, text="닫기", width=70, font=FONT, command=dlg.destroy).pack(side="right")
+
+    def generate_titles(self):
+        if self.title_busy or self.running:
+            return
+        main_kw = self.main_kw_entry.get().strip()
+        if not main_kw and not self.custom_longtails:
+            showerror("메인키워드", "메인키워드를 입력하거나 롱테일 설정에 키워드 목록을 넣으세요.")
+            return
+        try:
+            cnt = int(self.title_cnt_entry.get().strip() or "10")
+            if cnt <= 0:
+                raise ValueError
+        except ValueError:
+            showerror("생성 개수", "생성 개수는 1 이상의 숫자로 입력하세요.")
+            return
+
+        self.save_category(quiet=True)
+        forb = [w.strip() for w in self.forbidden_words.split(",") if w.strip()]
+        self.title_busy = True
+        self.gen_titles_btn.configure(state="disabled", text="2단계 생성 중…")
+        self.st_lbl.configure(text=f"롱테일 제목 {cnt}개 2단계 생성 + 필터링 중…")
+
+        def worker():
+            try:
+                items = ai_writer.generate_longtail_titles(
+                    main_kw=main_kw,
+                    count=cnt,
+                    forbidden=forb,
+                    used_suffixes=self.used_suffixes,
+                    custom_longtails=self.custom_longtails,
+                    stage1_prompt=self.stage1_prompt,
+                    stage2_prompt=self.stage2_prompt,
+                )
+                self.tq.put(("ok", items))
+            except Exception as e:
+                self.tq.put(("err", str(e)))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(150, self._poll_titles)
+
+    def _poll_titles(self):
+        try:
+            kind, val = self.tq.get_nowait()
+        except queue.Empty:
+            self.after(150, self._poll_titles)
+            return
+        self.title_busy = False
+        self.gen_titles_btn.configure(state="normal", text="✨ 롱테일 제목 생성")
+        if kind == "err":
+            self.st_lbl.configure(text="❌ 제목 생성 실패")
+            showerror("제목 생성 실패", val)
+            return
+        if not val:
+            self.st_lbl.configure(text="⚠ 조건을 통과한 제목이 없습니다")
+            return
+        for item in val:
+            self.last_suffix_map[item["full"]] = item["suffix"]
+            self.last_kw_map[item["full"]] = item["kw"]
+        cur = self.topics_box.get("1.0", "end-1c").strip()
+        new_block = "\n".join(item["full"] for item in val)
+        self.topics_box.delete("1.0", "end")
+        self.topics_box.insert("1.0", f"{cur}\n{new_block}" if cur else new_block)
+        self.v_keep_title.set(True)
+        self.st_lbl.configure(text=f"✅ 롱테일 제목 {len(val)}개 생성 완료 (금지어/중복 필터 적용)")
+
+    def _pick_img_dir(self):
+        d = filedialog.askdirectory(title="랜덤 이미지 폴더 선택")
+        if d:
+            self.img_dir_var.set(d)
+
+    def start_batch(self):
+        import random
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        from pathlib import Path
+
+        if self.running:
+            return
+        plats = [p for p, v in (("naver", self.v_naver), ("instagram", self.v_ig), ("threads", self.v_th)) if v.get()]
+        if not plats:
+            showerror("일괄 생성", "플랫폼을 하나 이상 선택하세요.")
+            return
+        lines = [l.strip() for l in self.topics_box.get("1.0", "end-1c").splitlines() if l.strip()]
+        if not lines:
+            showerror("일괄 생성", "주제 목록에 한 줄 이상 입력하세요.")
+            return
+        try:
+            n_len = int(self.len_entry.get().strip() or "5500")
+            img_cnt = int(self.img_cnt_entry.get().strip() or "0")
+            if n_len <= 0 or img_cnt < 0:
+                raise ValueError
+        except ValueError:
+            showerror("입력 오류", "분량과 사진 장수는 올바른 숫자로 입력하세요.")
+            return
+
+        img_dir = self.img_dir_var.get().strip()
+        img_pool = []
+        if img_dir:
+            p = Path(img_dir)
+            if not p.is_dir():
+                showerror("폴더 오류", f"이미지 폴더가 없습니다:\n{img_dir}")
+                return
+            img_pool = sorted(
+                (f for f in p.iterdir() if f.is_file() and f.suffix.lower() in IMAGE_EXT),
+                key=lambda f: [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", f.name)],
+            )
+            if not img_pool and img_cnt > 0:
+                showerror("이미지 없음", f"선택한 폴더에 이미지(jpg/png/webp)가 없습니다:\n{img_dir}")
+                return
+
+        accounts = load_accounts()
+        auto_pub = self.v_autopub.get()
+        do_enq = self.v_enq.get() or auto_pub
+        acc_name = self.acc_menu.get()
+        if do_enq and (not accounts or acc_name == "(계정 없음)"):
+            showerror("계정 없음", "대기열에 등록할 계정이 config.yaml 에 없습니다.")
+            return
+
+        self.save_category(quiet=True)
+        cat_prompt = self.prompt_box.get("1.0", "end-1c").strip()
+        main_kw = self.main_kw_entry.get().strip()
+        custom_only = self.v_custom_sys.get()
+        keep_title = self.v_keep_title.get()
+        title_sync = self.v_title_sync.get()
+        image_links = [e.get().strip() for e in self.link_entries]
+        mutate_rgb = self.v_mutate.get()
+        max_w = int(self.workers_menu.get())
+
+        self.running = True
+        self.run_btn.configure(state="disabled", text="생성 중…")
+        self.st_lbl.configure(text=f"[{self.current_cat}] {len(lines)}건 병렬 생성 중…")
+        self.log.delete("1.0", "end")
+
+        def make_folder_name(line: str, idx: int) -> str:
+            clean = re.sub(r'[\\/:*?"<>|]+', " ", line).strip().lstrip("_.")
+            base = (clean[:36].strip() or f"post_{idx}")
+            name, k = base, 2
+            while topics.name_error(name) is not None:
+                name = f"{base}_{k}"
+                k += 1
+            return name
+
+        def worker():
+            ai_cfg = ai_writer.load_ai_config()
+            total = len(lines)
+            ok_cnt = fail_cnt = 0
+            io_lock = threading.Lock()
+            tone = None if (custom_only and cat_prompt) else ai_writer.load_tones()[0]
+
+            def run_one(idx, line):
+                with io_lock:
+                    folder = make_folder_name(line, idx)
+                    topics.create_topic(folder)
+                picked_names = []
+                if img_pool and img_cnt > 0:
+                    chosen = img_pool[:img_cnt]
+                    picked_names = topics.add_media(folder, chosen)
+                    if mutate_rgb:
+                        mdir = topics.topic_dir(folder) / "media"
+                        for name in picked_names:
+                            image_mutator.mutate_image(mdir / name)
+
+                if title_sync:
+                    raw_kw = self.last_kw_map.get(line) or line
+                    post_keywords = ", ".join(dict.fromkeys(w for w in raw_kw.split() if len(w) >= 2))
+                else:
+                    post_keywords = ""
+
+                sync_guide = (
+                    f"\n- 본문은 위 제목의 세부 키워드({post_keywords})와 핵심 의문에 1:1로 맞춰 5~6개 소단락으로 나누어 "
+                    f"목표 분량({n_len}자)에 맞게 균형 있게 전개하세요."
+                    if (title_sync and post_keywords) else ""
+                )
+                title_prompt = (
+                    f"# 고정 제목\n{line}\n\ntitle 에는 위 고정 제목을 그대로 넣고, 위 제목에 맞는 본문을 작성하세요.{sync_guide}"
+                    if keep_title else
+                    f"# 제목 프롬프트\n{line}\n\n위 제목 프롬프트를 바탕으로 제목(title)을 작성하고, 그 제목에 맞는 본문을 작성하세요.{sync_guide}"
+                )
+                if custom_only and cat_prompt:
+                    req_prompt, sys_override = title_prompt, cat_prompt
+                else:
+                    req_prompt = title_prompt if not cat_prompt else f"{title_prompt}\n\n# 본문 지시사항\n{cat_prompt}"
+                    sys_override = ""
+
+                res = ai_writer.generate(
+                    topic=folder, prompt=req_prompt, tone=tone, platforms=plats,
+                    naver_chars=n_len, ig_chars=300, threads_chars=300,
+                    keywords=post_keywords, use_images=False,
+                    ai_cfg=ai_cfg, mode="predict", custom_system=sys_override,
+                )
+                if "naver" in plats:
+                    naver_body = res["naver_body"]
+                    if picked_names:
+                        naver_body = ai_writer.inject_images_evenly(naver_body, picked_names, links=image_links)
+                    topics.write_text(folder, "naver", naver_body)
+                if "instagram" in plats:
+                    topics.write_text(folder, "instagram", res["instagram_caption"])
+                if "threads" in plats:
+                    topics.write_text(folder, "threads", res["threads_post"])
+                meta = topics.read_meta(folder)
+                final_title = line if keep_title else (res["title"] or line)
+                meta["title"] = final_title
+                meta["ai"] = {
+                    "prompt": line, "category": self.current_cat,
+                    "naver_len": str(n_len), "ig_len": "300", "th_len": "300", "keywords": post_keywords,
+                }
+                topics.write_meta(folder, meta)
+                suffix = self.last_suffix_map.get(final_title)
+                if not suffix and main_kw and final_title.startswith(main_kw):
+                    suffix = final_title[len(main_kw):].strip()
+                if suffix:
+                    with io_lock:
+                        if suffix not in self.used_suffixes:
+                            self.used_suffixes.append(suffix)
+                            for c in self.categories:
+                                if c["name"] == self.current_cat:
+                                    c["used_suffixes"] = list(self.used_suffixes)
+                                    break
+                            self._write_categories()
+                enq_msg = ""
+                if do_enq and acc_name and acc_name != "(계정 없음)":
+                    enq_plats = [p for p in plats if p in ("naver", "threads")]
+                    if "instagram" in plats and picked_names:
+                        enq_plats.append("instagram")
+                    if enq_plats:
+                        with io_lock:
+                            msgs = enqueue.add_to_queue(folder, acc_name, enq_plats, meta["title"], False)
+                        enq_msg = " · " + "/".join(msgs)
+                    if "instagram" in plats and not picked_names:
+                        enq_msg += " (인스타는 미디어 추가 후 등록)"
+                img_tag = f" [사진 {len(picked_names)}장]" if picked_names else ""
+                return folder, res["title"], img_tag + enq_msg
+
+            with ThreadPoolExecutor(max_workers=max_w) as ex:
+                futs = {ex.submit(run_one, i, l): (i, l) for i, l in enumerate(lines, 1)}
+                for fut in as_completed(futs):
+                    i, l = futs[fut]
+                    try:
+                        folder, title, extra = fut.result()
+                        ok_cnt += 1
+                        self.q.put(("log", f"[{ok_cnt + fail_cnt}/{total}] ✅ {folder} | {title}{extra}\n"))
+                    except Exception as e:
+                        fail_cnt += 1
+                        self.q.put(("log", f"[{ok_cnt + fail_cnt}/{total}] ❌ {l[:30]}: {e}\n"))
+            self.q.put(("done", (ok_cnt, fail_cnt)))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(150, self._poll_batch)
+
+    def _poll_batch(self):
+        while True:
+            try:
+                kind, val = self.q.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "log":
+                self.log.insert("end", val)
+                self.log.see("end")
+            elif kind == "done":
+                ok_c, fail_c = val
+                self.running = False
+                self.run_btn.configure(state="normal", text="⚡ 일괄 생성 시작")
+                self.st_lbl.configure(text=f"완료: 성공 {ok_c}건 / 실패 {fail_c}건")
+                self.app.refresh_topics()
+                self.app.queue_tab.refresh()
+                self._refresh_suffix_btn()
+                if self.v_autopub.get() and ok_c > 0 and self.v_naver.get():
+                    rt = self.app.run_tab
+                    rt.dry.set(False)
+                    rt.only.set("네이버")
+                    self.app.tabs.set("실행")
+                    rt.start(confirm=False)
+                return
+        self.after(150, self._poll_batch)
+
+
 # ---------------------------------------------------------------- 대기열
 class QueueTab(ctk.CTkFrame):
     COLS = [("account", "계정", 70), ("platform", "플랫폼", 80), ("title", "제목", 200),
@@ -786,12 +1454,12 @@ class RunTab(ctk.CTkFrame):
         self.log.insert("end", text)
         self.log.see("end")
 
-    def start(self):
+    def start(self, confirm: bool = True):
         if self.proc:
             return
         self.app.editor.save(quiet=True)  # main.py 는 디스크의 파일을 읽으므로, 화면의 최신 글을 먼저 저장한다
         dry = self.dry.get()
-        if not dry and not yesno(
+        if confirm and not dry and not yesno(
                 "실제 실행","dry-run 이 아닙니다.\n대기열의 글이 실제로 게시됩니다 (인스타·스레드는 바로 공개 게시).\n\n계속할까요?"):
             return
         cmd = [sys.executable, "-u", "main.py"]
@@ -873,10 +1541,12 @@ class App(ctk.CTk):
         main.grid(row=0, column=1, sticky="nsew", padx=14, pady=12)
         self.tabs = ctk.CTkTabview(main)
         self.tabs.pack(fill="both", expand=True)
-        for t in ("편집", "대기열", "실행"):
+        for t in ("편집", "일괄 생성", "대기열", "실행"):
             self.tabs.add(t)
         self.editor = Editor(self.tabs.tab("편집"), self)
         self.editor.pack(fill="both", expand=True)
+        self.batch_tab = BatchTab(self.tabs.tab("일괄 생성"), self)
+        self.batch_tab.pack(fill="both", expand=True)
         self.queue_tab = QueueTab(self.tabs.tab("대기열"), self)
         self.queue_tab.pack(fill="both", expand=True)
         self.run_tab = RunTab(self.tabs.tab("실행"), self)

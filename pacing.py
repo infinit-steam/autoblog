@@ -70,6 +70,8 @@ class Pacing:
     def allow(self, account: str) -> tuple[bool, str]:
         if self.is_rest_day(account):
             return False, "오늘은 휴무일(skip_day_prob)"
+        if int(self.c["daily_limit"]) <= 0:
+            return True, ""
         used, lim = self.count_today(account), self.limit_today(account)
         if used >= lim:
             return False, f"오늘 한도 도달 ({used}/{lim})"

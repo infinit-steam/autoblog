@@ -4,12 +4,14 @@ config.yaml 의 `browser:` 값으로 전환한다.
   browser: chrome    # 일반 Chrome + 계정별 전용 프로필 폴더 (무료)
   browser: dolphin   # Dolphin{Anty} (유료 플랜의 automation 필요)
 """
+import os
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).parent
 _dolphin = None
+_dolphin_key = None
 
 # 로그인 쿠키를 유지할 사이트. 세션 쿠키(만료일 없음)는 브라우저를 닫으면 사라지므로,
 # 닫기 직전에 만료일을 붙여 Chrome 자신의 쿠키 저장소에 남긴다 ('로그인 상태 유지' 를 놓쳐도 로그인이 유지됨).
@@ -74,13 +76,23 @@ def _open_chrome(cfg: dict, account: dict):
 
 @contextmanager
 def _open_dolphin(cfg: dict, account: dict):
-    global _dolphin
+    global _dolphin, _dolphin_key
     from dolphin import Dolphin, open_profile
 
-    if _dolphin is None:
-        d = cfg["dolphin"]
-        _dolphin = Dolphin(d["local_api"], d["token"])
-    with open_profile(_dolphin, account["profile_id"]) as page:
+    d = cfg.get("dolphin") or {}
+    local_api = str(d.get("local_api") or "http://localhost:3001").strip()
+    token = str(d.get("token") or os.environ.get("DOLPHIN_API_TOKEN") or "").strip()
+    if not token or token.startswith("여기에_"):
+        raise ValueError("config.yaml 의 dolphin.token (또는 환경변수 DOLPHIN_API_TOKEN)을 입력하세요.")
+    pid = str(account.get("profile_id") or "").strip()
+    if not pid or pid.startswith("도핀_프로필ID"):
+        raise ValueError(f"계정 '{account.get('name', '')}' 의 Dolphin profile_id 가 설정되지 않았습니다.")
+
+    key = (local_api, token)
+    if _dolphin is None or _dolphin_key != key:
+        _dolphin = Dolphin(local_api, token)
+        _dolphin_key = key
+    with open_profile(_dolphin, pid, headless=bool(d.get("headless", False))) as page:
         yield page
 
 

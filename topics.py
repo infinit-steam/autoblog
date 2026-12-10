@@ -152,7 +152,8 @@ def add_media(topic: str, sources) -> list[str]:
             i += 1
         shutil.copy2(s, dest)
         added.append(dest.name)
-    _save_order(topic, [f.name for f in media_files(topic)])
+    existing = [f.name for f in media_files(topic) if f.name not in added]
+    _save_order(topic, existing + added)
     return added
 
 
