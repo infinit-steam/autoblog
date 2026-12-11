@@ -280,11 +280,8 @@ def normalize_result(result: dict, platforms, image_names: list[str],
 
 
 def inject_images_evenly(body: str, image_names: list[str], links: list[str] | None = None) -> str:
-    """본문 문단 사이에 [[image:../media/파일명]] (또는 @@링크) 마커를 균등하게 배치한다."""
+    """본문 맨 앞에 [[image:../media/파일명]] (또는 @@링크) 마커를 순서대로 모두 배치하고 아래에 본문을 둔다."""
     if not image_names or not body.strip() or MARKER_RE.search(body):
-        return body
-    paras = [p.strip() for p in re.split(r"\n\s*\n", body.strip()) if p.strip()]
-    if not paras:
         return body
     clean_links = [l.strip() for l in (links or [])]
 
@@ -297,17 +294,8 @@ def inject_images_evenly(body: str, image_names: list[str], links: list[str] | N
             link = clean_links[idx]
         return f"[[image:../media/{name}@@{link}]]" if link else f"[[image:../media/{name}]]"
 
-    step = max(1, len(paras) // (len(image_names) + 1))
-    out, img_idx = [], 0
-    for i, p in enumerate(paras, 1):
-        out.append(p)
-        if img_idx < len(image_names) and (i % step == 0 or i == len(paras)):
-            out.append(_marker(img_idx))
-            img_idx += 1
-    while img_idx < len(image_names):
-        out.append(_marker(img_idx))
-        img_idx += 1
-    return "\n\n".join(out)
+    markers = "\n".join(_marker(i) for i in range(len(image_names)))
+    return f"{markers}\n\n{body.strip()}"
 
 
 # ---------------------------------------------------------------- 호출
@@ -447,19 +435,23 @@ def generate_text(prompt: str, ai_cfg: dict | None = None) -> str:
 DEFAULT_STAGE1_PROMPT = """씨드 키워드: {메인키워드}
 생성 개수: {개수}
 금지어: {금지어}
+이미 발행한 제목(비슷한 주제·키워드 조합은 피하고 새로운 세부 주제를 만들 것):
+{기존제목}
 
-너는 네이버 블로그 SEO 전문가다.
-"{메인키워드}"로 검색하는 사람들이 실제로 찾는 서로 다른 세부 주제의 롱테일 키워드 조합을 {개수}개 만들어라.
-- 각 줄은 "{메인키워드}"로 시작하고, 뒤에 세부 검색 키워드 2~4개를 조사 없이 공백으로 나열한다.
-  예시:
-  음주운전 행정심판 기간 면허취소 인용 비용
-  음주운전 이의신청 면허취소 기간 생계형 운전자 면허구제
-  음주운전 초범 처벌 벌금 면허취소 혈중알콜농도
-- 각 줄은 서로 다른 세부 주제로 겹치지 않게 구성한다.
+너는 네이버 블로그 SEO·콘텐츠 기획 전문가다.
+"{메인키워드}"를 검색하는 사람들이 실제로 찾는 서로 다른 주제를 {개수}개 만들어라.
+아래 4가지 유형을 골고루 섞어 매 줄이 다른 주제가 되게 구성하라:
+1) 세부 제도·절차 키워드 나열형 (예: 음주운전 행정심판 기간 면허취소 인용 비용)
+2) 구체적 사건 상황·사례형 (예: 전날 숙취운전 출근길 음주운전, 대리운전 대기 중 주차장 이동 음주운전, 생계형 화물운전직 음주운전)
+3) 비교·타임라인·체크리스트형 (예: 음주운전 행정심판 이의신청 차이, 음주운전 단속 적발 후 90일 절차)
+4) 실제 검색어·질문형 핵심어 (예: 음주운전 초범 벌금 면허정지 기준, 음주운전 혈중알콜농도 수치 측정 이의)
+
+규칙:
+- 모든 줄에는 "{메인키워드}"가 포함되어야 한다.
 - 금지어({금지어})는 절대 포함하지 않는다.
-- 출력은 롱테일 키워드만 한 줄에 하나씩 출력한다. 번호나 설명은 쓰지 않는다."""
+- 출력은 주제/키워드 줄만 한 줄에 하나씩 출력한다. 번호나 설명은 쓰지 않는다."""
 
-DEFAULT_STAGE2_PROMPT = """아래 각 롱테일 키워드 묶음 뒤에 자연스럽게 이어 붙일 "뒷말"만 각각 작성하라.
+DEFAULT_STAGE2_PROMPT = """아래 각 주제/키워드 뒤에 자연스럽게 이어 붙일 "뒷말"만 각각 작성하라.
 
 [키워드 목록]
 {키워드목록}
@@ -469,12 +461,24 @@ DEFAULT_STAGE2_PROMPT = """아래 각 롱테일 키워드 묶음 뒤에 자연�
 
 [규칙]
 - 금지어: {금지어} (절대 사용 금지)
-- 뒷말은 앞 키워드를 검색한 사람이 다음으로 궁금해할 이야기여야 하며, 키워드와 이어 읽으면 자연스러운 한 문장이 되어야 한다.
-  예시: "은 어떤 자료를 볼까", "초기에 살필 증거와 절차", "판단에 중요한 자료와 대응 시점", "는 처벌에 어떤 영향을 줄까"
-- 뒷말에는 앞 키워드에 있는 단어와 숫자를 쓰지 않고, 첫 단어는 앞 키워드에 없는 말로 시작한다.
+- 뒷말은 앞의 주제를 검색한 사람이 다음으로 궁금해할 이야기여야 하며, 앞과 이어 읽으면 자연스러운 한 문장이 되어야 한다.
+  예시: "초기에 살필 증거와 절차", "가능성을 가르는 판단 기준은?", "실제 진행 시 자주 묻는 쟁점 정리", "준비 전 체크할 핵심 서류"
+- 질문형("~될까?", "~무엇이 다를까?"), 절차형("~단계별 정리"), 비교형("~선택 기준") 등 다양한 어미를 섞어 쓴다.
+- 뒷말에는 앞 키워드에 있는 단어와 숫자를 반복하지 않고, 첫 단어는 앞 키워드에 없는 말로 시작한다.
 - 모든 뒷말은 서로 다른 단어로 시작하고, 이미 발행한 뒷말과 겹치지 않게 쓴다.
 - 장담(무조건, 반드시, 100%) 표현은 쓰지 않는다.
-- 출력은 입력된 키워드 목록 순서에 맞춰 "뒷말만" 번호(1. 2. ...)와 함께 한 줄에 하나씩 출력한다. 앞 키워드는 반복하지 않는다."""
+- 출력은 입력된 목록 순서에 맞춰 "뒷말만" 번호(1. 2. ...)와 함께 한 줄에 하나씩 출력한다. 앞 키워드는 반복하지 않는다."""
+
+
+DEFAULT_REGIONS = [
+    "서울", "강남", "서초", "송파", "마포", "영등포", "강서", "노원", "관악", "강동",
+    "부산", "해운대", "서면", "사상", "대구", "수성구", "달서구",
+    "인천", "부평", "송도", "남동구", "광주", "대전", "유성", "울산", "세종",
+    "수원", "용인", "성남", "분당", "고양", "일산", "화성", "동탄", "안산", "안양",
+    "부천", "평택", "의정부", "남양주", "시흥", "파주", "김포", "하남", "광명",
+    "천안", "아산", "청주", "충주", "전주", "군산", "익산", "여수", "순천", "목포",
+    "포항", "구미", "경주", "창원", "김해", "진주", "양산", "춘천", "원주", "강릉", "제주",
+]
 
 
 def _clean_line(s: str) -> str:
@@ -501,26 +505,66 @@ def _valid_suffix(kw_line: str, suffix: str, forbidden: list[str], seen_suffixes
     return True
 
 
+def _title_tokens(text: str, main_kw: str = "", regions: list[str] | None = None) -> set[str]:
+    """지역명과 메인키워드를 제외한 핵심 어절 집합을 뽑아 유사 제목 비교에 사용한다."""
+    s = re.sub(r"[^\w\s]", " ", text or "")
+    drop = set((main_kw or "").split())
+    for r in (regions or DEFAULT_REGIONS):
+        drop.add(r)
+        drop.add(f"{r}에서")
+    tokens = set()
+    for w in s.split():
+        for d in drop:
+            if d and w.startswith(d) and len(w) > len(d):
+                w = w[len(d):]
+        if w in drop or len(w) < 2:
+            continue
+        tokens.add(w.lower())
+    return tokens
+
+
+def _is_similar_tokens(cand: set[str], existing: list[set[str]], threshold: float = 0.65) -> bool:
+    if not cand:
+        return False
+    for ex in existing:
+        if not ex:
+            continue
+        inter = len(cand & ex)
+        if min(len(cand), len(ex)) < 3:
+            if cand == ex:
+                return True
+        elif inter / min(len(cand), len(ex)) >= threshold:
+            return True
+    return False
+
+
 def generate_longtail_titles(
     main_kw: str,
     count: int,
     forbidden: list[str] | None = None,
     used_suffixes: list[str] | None = None,
+    used_titles: list[str] | None = None,
     custom_longtails: list[str] | None = None,
     stage1_prompt: str = DEFAULT_STAGE1_PROMPT,
     stage2_prompt: str = DEFAULT_STAGE2_PROMPT,
+    use_region_prefix: bool = False,
+    regions: list[str] | None = None,
     ai_cfg: dict | None = None,
 ) -> list[dict]:
-    """2단계 롱테일 제목 생성 + 금지어/중복 필터링.
+    """2단계 롱테일 제목 생성 + 금지어/중복/유사도 필터링.
 
     반환: [{"full": 전체제목, "kw": 앞키워드, "suffix": 뒷말}, ...]
     """
     ai_cfg = ai_cfg or load_ai_config()
     forb = [w.strip() for w in (forbidden or []) if w.strip()]
     used = {re.sub(r"\s+", " ", s).strip() for s in (used_suffixes or []) if s.strip()}
+    reg_pool = [r.strip() for r in (regions or DEFAULT_REGIONS) if r.strip()]
+    existing_title_list = [t.strip() for t in (used_titles or []) if t.strip()]
+    existing_token_sets = [_title_tokens(t, main_kw, reg_pool) for t in existing_title_list]
 
-    # 1단계: 롱테일 키워드 묶음 확보 (직접 입력 우선, 없으면 AI 자동 생성)
+    # 1단계: 롱테일 키워드 묶음 확보 (직접 입력 우선, 없으면 AI 자동 생성 + 유사도 필터)
     kw_lines: list[str] = []
+    kw_token_sets: list[set[str]] = list(existing_token_sets)
     for line in (custom_longtails or []):
         c = _clean_line(line)
         if c and not _has_forbidden(c, forb) and c not in kw_lines:
@@ -529,35 +573,75 @@ def generate_longtail_titles(
     if not kw_lines:
         if not main_kw.strip():
             raise AIError("메인키워드 또는 롱테일 키워드 목록을 입력하세요.")
-        ask_cnt = max(count + 3, int(count * 1.4))
-        p1 = (
-            (stage1_prompt or DEFAULT_STAGE1_PROMPT)
-            .replace("{메인키워드}", main_kw.strip())
-            .replace("{개수}", str(ask_cnt))
-            .replace("{금지어}", ", ".join(forb) or "(없음)")
-        )
-        raw1 = generate_text(p1, ai_cfg)
-        for line in raw1.splitlines():
-            c = _clean_line(line)
-            if not c or _has_forbidden(c, forb):
-                continue
-            if main_kw.strip() and not c.startswith(main_kw.strip()):
-                c = f"{main_kw.strip()} {c}"
-            if c not in kw_lines:
-                kw_lines.append(c)
+        recent_titles = "\n".join(existing_title_list[-120:]) if existing_title_list else "(없음)"
+        for _ in range(2):
+            need = count - len(kw_lines)
+            if need <= 0:
+                break
+            ask_cnt = max(need + 3, int(need * 1.5))
+            p1 = (
+                (stage1_prompt or DEFAULT_STAGE1_PROMPT)
+                .replace("{메인키워드}", main_kw.strip())
+                .replace("{개수}", str(ask_cnt))
+                .replace("{금지어}", ", ".join(forb) or "(없음)")
+                .replace("{기존제목}", recent_titles)
+            )
+            raw1 = generate_text(p1, ai_cfg)
+            for line in raw1.splitlines():
+                c = _clean_line(line)
+                if not c or _has_forbidden(c, forb):
+                    continue
+                if main_kw.strip() and not c.startswith(main_kw.strip()):
+                    c = f"{main_kw.strip()} {c}"
+                toks = _title_tokens(c, main_kw, reg_pool)
+                if c not in kw_lines and not _is_similar_tokens(toks, kw_token_sets):
+                    kw_lines.append(c)
+                    kw_token_sets.append(toks)
+                    if len(kw_lines) >= count:
+                        break
 
     kw_lines = kw_lines[:count]
     if not kw_lines:
         raise AIError("유효한 롱테일 키워드를 생성하지 못했습니다. 금지어나 프롬프트를 확인하세요.")
 
-    # 2단계: 각 키워드 묶음에 대한 뒷말 생성 + 필터링 (부족분 1회 재요청)
+    if use_region_prefix:
+        import random
+        pool = [r.strip() for r in (regions or DEFAULT_REGIONS) if r.strip()]
+        if pool:
+            picked_regions: list[str] = []
+            while len(picked_regions) < len(kw_lines):
+                chunk = list(pool)
+                random.shuffle(chunk)
+                picked_regions.extend(chunk)
+            mixed_lines = []
+            for idx, (kw, reg) in enumerate(zip(kw_lines, picked_regions)):
+                if kw.startswith(reg):
+                    mixed_lines.append(kw)
+                    continue
+                mode_idx = idx % 4
+                if mode_idx == 0:
+                    # 유형 A: 지역+키워드 붙여쓰기 앞배치 (강남음주운전 ...)
+                    mixed_lines.append(f"{reg}{kw}")
+                elif mode_idx == 1:
+                    # 유형 B: 자연스러운 지역 문맥형 (부산에서 음주운전 ...)
+                    mixed_lines.append(f"{reg}에서 {kw}")
+                elif mode_idx == 2:
+                    # 유형 C: 지역 띄어쓰기 결합형 (대구 음주운전 ...)
+                    mixed_lines.append(f"{reg} {kw}")
+                else:
+                    # 유형 D: 전국 공통 정보·사례형 (지역명 미삽입)
+                    mixed_lines.append(kw)
+            kw_lines = mixed_lines
+
+    # 2단계: 각 키워드 묶음에 대한 뒷말 생성 + 유사도/중복 필터링 (부족분 1회 재요청)
     results: dict[int, dict] = {}
     seen_suffixes = set(used)
     seen_starts: set[str] = set()
+    seen_full_tokens: list[set[str]] = list(existing_token_sets)
 
     def _run_stage2(indices: list[int]):
         numbered = "\n".join(f"{pos + 1}. {kw_lines[idx]}" for pos, idx in enumerate(indices))
-        used_text = "\n".join(sorted(seen_suffixes)) if seen_suffixes else "(없음)"
+        used_text = "\n".join(sorted(seen_suffixes)[-120:]) if seen_suffixes else "(없음)"
         p2 = (
             (stage2_prompt or DEFAULT_STAGE2_PROMPT)
             .replace("{키워드목록}", numbered)
@@ -581,9 +665,14 @@ def generate_longtail_titles(
                 suf = suf[len(kw):].strip()
             if _valid_suffix(kw, suf, forb, seen_suffixes, seen_starts):
                 norm = re.sub(r"\s+", " ", suf).strip()
+                full = f"{kw} {norm}"
+                full_toks = _title_tokens(full, main_kw, reg_pool)
+                if _is_similar_tokens(full_toks, seen_full_tokens, threshold=0.72):
+                    continue
                 seen_suffixes.add(norm)
                 seen_starts.add(norm.split()[0].lower())
-                results[idx] = {"full": f"{kw} {norm}", "kw": kw, "suffix": norm}
+                seen_full_tokens.append(full_toks)
+                results[idx] = {"full": full, "kw": kw, "suffix": norm}
 
     _run_stage2(list(range(len(kw_lines))))
     missing = [i for i in range(len(kw_lines)) if i not in results]

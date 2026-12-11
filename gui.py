@@ -706,7 +706,9 @@ class BatchTab(ctk.CTkFrame):
         self.stage2_prompt = ai_writer.DEFAULT_STAGE2_PROMPT
         self.forbidden_words = self.DEFAULT_FORBIDDEN
         self.custom_longtails: list[str] = []
+        self.region_list: list[str] = list(ai_writer.DEFAULT_REGIONS)
         self.used_suffixes: list[str] = []
+        self.used_titles: list[str] = []
         self.last_suffix_map: dict[str, str] = {}
         self.last_kw_map: dict[str, str] = {}
 
@@ -738,9 +740,12 @@ class BatchTab(ctk.CTkFrame):
         self.gen_titles_btn = ctk.CTkButton(tbar, text="✨ 롱테일 제목 생성", width=145, font=FONT,
                                             fg_color="#1f6aa5", command=self.generate_titles)
         self.gen_titles_btn.pack(side="left", padx=(0, 6))
-        self.title_cfg_btn = ctk.CTkButton(tbar, text="롱테일 설정 · 키워드목록 · 기존뒷말 (0)", width=260, font=FONT,
+        self.title_cfg_btn = ctk.CTkButton(tbar, text="롱테일 설정 · 키워드목록 · 기존뒷말 (0)", width=250, font=FONT,
                                            fg_color="#555", hover_color="#333", command=self.edit_title_settings)
         self.title_cfg_btn.pack(side="left")
+        self.v_region_prefix = tk.BooleanVar(value=True)
+        ctk.CTkCheckBox(tbar, text="전국 지역명 앞배치", variable=self.v_region_prefix, font=FONT).pack(
+            side="left", padx=(10, 0))
 
         # 2) 중단 2열: 왼쪽 = 커스텀 프롬프트 지침 / 오른쪽 = 주제 목록
         mid = ctk.CTkFrame(self, fg_color="transparent")
@@ -778,8 +783,11 @@ class BatchTab(ctk.CTkFrame):
         self.len_entry.pack(side="left", padx=(4, 2))
         ctk.CTkLabel(r1, text="자", font=FONT).pack(side="left", padx=(0, 14))
         self.v_title_sync = tk.BooleanVar(value=True)
-        ctk.CTkCheckBox(r1, text="제목 키워드·주제에 비례해 본문 자동 구성", variable=self.v_title_sync,
+        ctk.CTkCheckBox(r1, text="제목 맞춤 본문(키워드 과다반복 방지)", variable=self.v_title_sync,
                         font=FONT).pack(side="left")
+        self.v_mix_format = tk.BooleanVar(value=True)
+        ctk.CTkCheckBox(r1, text="본문 4종 포맷 혼합", variable=self.v_mix_format,
+                        font=FONT).pack(side="left", padx=(10, 0))
 
         # 4) 옵션 줄 2: 사진 폴더(1번~순서대로) / 장수 / RGB 변형
         r2 = ctk.CTkFrame(self, fg_color="transparent")
@@ -902,8 +910,11 @@ class BatchTab(ctk.CTkFrame):
             "stage1_prompt": self.stage1_prompt,
             "stage2_prompt": self.stage2_prompt,
             "forbidden_words": self.forbidden_words,
+            "use_region_prefix": self.v_region_prefix.get(),
+            "regions": list(self.region_list),
             "custom_longtails": list(self.custom_longtails),
             "used_suffixes": list(self.used_suffixes),
+            "used_titles": list(self.used_titles),
             "custom_sys": self.v_custom_sys.get(),
             "keep_title": self.v_keep_title.get(),
             "naver": self.v_naver.get(),
@@ -911,6 +922,7 @@ class BatchTab(ctk.CTkFrame):
             "threads": self.v_th.get(),
             "naver_len": self.len_entry.get().strip() or "5500",
             "title_sync": self.v_title_sync.get(),
+            "mix_format": self.v_mix_format.get(),
             "image_dir": self.img_dir_var.get().strip(),
             "img_count": self.img_cnt_entry.get().strip() or "0",
             "image_links": [e.get().strip() for e in self.link_entries],
@@ -932,8 +944,12 @@ class BatchTab(ctk.CTkFrame):
         self.stage1_prompt = c.get("stage1_prompt") or ai_writer.DEFAULT_STAGE1_PROMPT
         self.stage2_prompt = c.get("stage2_prompt") or ai_writer.DEFAULT_STAGE2_PROMPT
         self.forbidden_words = c.get("forbidden_words", self.DEFAULT_FORBIDDEN)
+        self.v_region_prefix.set(bool(c.get("use_region_prefix", True)))
+        regs = c.get("regions")
+        self.region_list = [str(r).strip() for r in regs if str(r).strip()] if regs else list(ai_writer.DEFAULT_REGIONS)
         self.custom_longtails = [str(s).strip() for s in (c.get("custom_longtails") or []) if str(s).strip()]
         self.used_suffixes = [str(s).strip() for s in (c.get("used_suffixes") or []) if str(s).strip()]
+        self.used_titles = [str(s).strip() for s in (c.get("used_titles") or []) if str(s).strip()]
         self._refresh_suffix_btn()
         self.v_custom_sys.set(bool(c.get("custom_sys", True)))
         self.v_keep_title.set(bool(c.get("keep_title", False)))
@@ -943,6 +959,7 @@ class BatchTab(ctk.CTkFrame):
         self.len_entry.delete(0, "end")
         self.len_entry.insert(0, str(c.get("naver_len", "5500")))
         self.v_title_sync.set(bool(c.get("title_sync", True)))
+        self.v_mix_format.set(bool(c.get("mix_format", True)))
         self.img_dir_var.set(c.get("image_dir", ""))
         self.img_cnt_entry.delete(0, "end")
         self.img_cnt_entry.insert(0, str(c.get("img_count", "7")))
@@ -999,7 +1016,8 @@ class BatchTab(ctk.CTkFrame):
 
     def _refresh_suffix_btn(self):
         kw_tag = f" · 직접키워드 {len(self.custom_longtails)}" if self.custom_longtails else ""
-        self.title_cfg_btn.configure(text=f"롱테일 설정{kw_tag} · 기존뒷말 ({len(self.used_suffixes)})")
+        self.title_cfg_btn.configure(
+            text=f"롱테일 설정{kw_tag} · 기존제목 {len(self.used_titles)} · 뒷말 {len(self.used_suffixes)}")
 
     def edit_title_settings(self):
         dlg = ctk.CTkToplevel(self)
@@ -1015,6 +1033,13 @@ class BatchTab(ctk.CTkFrame):
         forb_entry.pack(side="left", fill="x", expand=True, padx=(8, 0))
         forb_entry.insert(0, self.forbidden_words)
 
+        rrow = ctk.CTkFrame(dlg, fg_color="transparent")
+        rrow.pack(fill="x", padx=16, pady=(0, 6))
+        ctk.CTkLabel(rrow, text="지역명 목록 (쉼표 구분)", font=FONT).pack(side="left")
+        reg_entry = ctk.CTkEntry(rrow, font=FONT)
+        reg_entry.pack(side="left", fill="x", expand=True, padx=(8, 0))
+        reg_entry.insert(0, ", ".join(self.region_list))
+
         ctk.CTkLabel(dlg, font=FONT, anchor="w",
                      text="직접 입력 롱테일 키워드 목록 (선택 · 한 줄에 1개 — 비워 두면 1단계 AI가 자동 생성)").pack(
             fill="x", padx=16, pady=(2, 2))
@@ -1024,7 +1049,7 @@ class BatchTab(ctk.CTkFrame):
             ck_box.insert("1.0", "\n".join(self.custom_longtails))
 
         ctk.CTkLabel(dlg, font=FONT, anchor="w",
-                     text="1단계 프롬프트 — 세부 롱테일 키워드 생성 ({메인키워드}, {개수}, {금지어})").pack(
+                     text="1단계 프롬프트 — 세부 롱테일 키워드 생성 ({메인키워드}, {개수}, {금지어}, {기존제목})").pack(
             fill="x", padx=16, pady=(2, 2))
         s1_box = ctk.CTkTextbox(dlg, height=120, font=FONT, wrap="word")
         s1_box.pack(fill="x", padx=16, pady=(0, 6))
@@ -1037,22 +1062,34 @@ class BatchTab(ctk.CTkFrame):
         s2_box.pack(fill="x", padx=16, pady=(0, 6))
         s2_box.insert("1.0", self.stage2_prompt)
 
+        bar = ctk.CTkFrame(dlg, fg_color="transparent")
+        bar.pack(side="bottom", fill="x", padx=16, pady=(6, 12))
+
         ctk.CTkLabel(dlg, font=FONT, anchor="w",
-                     text="이미 발행한 제목 뒷말 (한 줄에 1개 — 일괄 생성 성공 시 자동 누적됨)").pack(
+                     text="이미 발행한 전체 제목 · 뒷말 이력 (content 폴더를 지워도 유지되며, 유사 제목 자동 회피)").pack(
             fill="x", padx=16, pady=(2, 2))
-        sx_box = ctk.CTkTextbox(dlg, height=100, font=FONT, wrap="both")
-        sx_box.pack(fill="both", expand=True, padx=16, pady=(0, 8))
+        hist = ctk.CTkFrame(dlg, fg_color="transparent")
+        hist.pack(fill="both", expand=True, padx=16, pady=(0, 4))
+        hist.grid_columnconfigure(0, weight=1)
+        hist.grid_columnconfigure(1, weight=1)
+        hist.grid_rowconfigure(0, weight=1)
+        tt_box = ctk.CTkTextbox(hist, height=90, font=FONT, wrap="word")
+        tt_box.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        sx_box = ctk.CTkTextbox(hist, height=90, font=FONT, wrap="word")
+        sx_box.grid(row=0, column=1, sticky="nsew")
+        if self.used_titles:
+            tt_box.insert("1.0", "\n".join(self.used_titles))
         if self.used_suffixes:
             sx_box.insert("1.0", "\n".join(self.used_suffixes))
 
-        bar = ctk.CTkFrame(dlg, fg_color="transparent")
-        bar.pack(fill="x", padx=16, pady=(0, 12))
-
         def save_dlg():
             self.forbidden_words = forb_entry.get().strip()
+            regs = [r.strip() for r in reg_entry.get().split(",") if r.strip()]
+            self.region_list = regs or list(ai_writer.DEFAULT_REGIONS)
             self.custom_longtails = [l.strip() for l in ck_box.get("1.0", "end-1c").splitlines() if l.strip()]
             self.stage1_prompt = s1_box.get("1.0", "end-1c").strip() or ai_writer.DEFAULT_STAGE1_PROMPT
             self.stage2_prompt = s2_box.get("1.0", "end-1c").strip() or ai_writer.DEFAULT_STAGE2_PROMPT
+            self.used_titles = [l.strip() for l in tt_box.get("1.0", "end-1c").splitlines() if l.strip()]
             self.used_suffixes = [l.strip() for l in sx_box.get("1.0", "end-1c").splitlines() if l.strip()]
             self._refresh_suffix_btn()
             self.save_category(quiet=True)
@@ -1065,7 +1102,8 @@ class BatchTab(ctk.CTkFrame):
             s2_box.insert("1.0", ai_writer.DEFAULT_STAGE2_PROMPT)
 
         def clear_suffixes():
-            if yesno("초기화", "기존 뒷말 기록을 모두 비울까요?", parent=dlg):
+            if yesno("초기화", "기존 제목·뒷말 이력을 모두 비울까요?", parent=dlg):
+                tt_box.delete("1.0", "end")
                 sx_box.delete("1.0", "end")
 
         ctk.CTkButton(bar, text="저장", width=80, font=FONT, fg_color="#2e8b57", command=save_dlg).pack(side="left")
@@ -1102,9 +1140,12 @@ class BatchTab(ctk.CTkFrame):
                     count=cnt,
                     forbidden=forb,
                     used_suffixes=self.used_suffixes,
+                    used_titles=self.used_titles,
                     custom_longtails=self.custom_longtails,
                     stage1_prompt=self.stage1_prompt,
                     stage2_prompt=self.stage2_prompt,
+                    use_region_prefix=self.v_region_prefix.get(),
+                    regions=self.region_list,
                 )
                 self.tq.put(("ok", items))
             except Exception as e:
@@ -1196,6 +1237,7 @@ class BatchTab(ctk.CTkFrame):
         custom_only = self.v_custom_sys.get()
         keep_title = self.v_keep_title.get()
         title_sync = self.v_title_sync.get()
+        mix_format = self.v_mix_format.get()
         image_links = [e.get().strip() for e in self.link_entries]
         mutate_rgb = self.v_mutate.get()
         max_w = int(self.workers_menu.get())
@@ -1234,17 +1276,36 @@ class BatchTab(ctk.CTkFrame):
                         for name in picked_names:
                             image_mutator.mutate_image(mdir / name)
 
+                BODY_FORMATS = [
+                    "사건 상황·사례 분석형: 구체적인 적발 경위와 현실적인 사례를 중심으로 쟁점과 대응 흐름을 풀어쓰세요.",
+                    "자주 묻는 질문 Q&A형: 독자가 가장 궁금해할 질문 5~6개를 소제목으로 잡고 실무 기준으로 명쾌하게 답변하세요.",
+                    "단계별 타임라인형: 적발 직후 → 경찰 조사 → 행정심판/이의신청 등 시간 순서대로 해야 할 절차를 정리하세요.",
+                    "체크리스트·비교형: 유리·불리 요소, 준비 서류 체크리스트, 선택 기준 비교표 형태로 알기 쉽게 정리하세요.",
+                ]
                 if title_sync:
                     raw_kw = self.last_kw_map.get(line) or line
-                    post_keywords = ", ".join(dict.fromkeys(w for w in raw_kw.split() if len(w) >= 2))
+                    # 첫 단어(예: '대전음주운전' 또는 '대전에서')는 지역명이 섞여 있으므로 본문 키워드에서는 제외하고
+                    # 실제 내용 쟁점 키워드만 추출한다.
+                    words = list(dict.fromkeys(w for w in raw_kw.split() if len(w) >= 2))
+                    first_w = words[0] if words else ""
+                    clean_first = main_kw if (main_kw and main_kw in first_w) else ""
+                    detail_list = ([clean_first] if clean_first else []) + words[1:6]
+                    detail_kws = ", ".join(dict.fromkeys(w for w in detail_list if w))
+                    post_keywords = detail_kws
                 else:
-                    post_keywords = ""
+                    first_w, detail_kws, post_keywords = "", "", ""
 
-                sync_guide = (
-                    f"\n- 본문은 위 제목의 세부 키워드({post_keywords})와 핵심 의문에 1:1로 맞춰 5~6개 소단락으로 나누어 "
-                    f"목표 분량({n_len}자)에 맞게 균형 있게 전개하세요."
-                    if (title_sync and post_keywords) else ""
-                )
+                sync_parts = [
+                    "- 본문에는 제목 문장 전체나 띄어쓰기 없는 '지역명+키워드'(예: 대전음주운전, 강남음주운전)를 그대로 복사해 넣지 마세요.",
+                    "- 본문은 일반 '음주운전' 사안으로 자연스럽게 설명하고, 지역명은 억지로 넣지 마세요(필요 시 문맥상 1회만 'OO 지역'처럼 띄어 써서 가볍게 언급).",
+                ]
+                if title_sync and detail_kws:
+                    sync_parts.append(
+                        f"- 본문 소단락은 세부 쟁점({detail_kws})에 맞춰 5~6개 단락으로 자연스럽게 전개하세요."
+                    )
+                if mix_format:
+                    sync_parts.append(f"- 이번 글의 전개 포맷: {BODY_FORMATS[(idx - 1) % len(BODY_FORMATS)]}")
+                sync_guide = "\n" + "\n".join(sync_parts)
                 title_prompt = (
                     f"# 고정 제목\n{line}\n\ntitle 에는 위 고정 제목을 그대로 넣고, 위 제목에 맞는 본문을 작성하세요.{sync_guide}"
                     if keep_title else
@@ -1282,15 +1343,21 @@ class BatchTab(ctk.CTkFrame):
                 suffix = self.last_suffix_map.get(final_title)
                 if not suffix and main_kw and final_title.startswith(main_kw):
                     suffix = final_title[len(main_kw):].strip()
-                if suffix:
-                    with io_lock:
-                        if suffix not in self.used_suffixes:
-                            self.used_suffixes.append(suffix)
-                            for c in self.categories:
-                                if c["name"] == self.current_cat:
-                                    c["used_suffixes"] = list(self.used_suffixes)
-                                    break
-                            self._write_categories()
+                with io_lock:
+                    changed = False
+                    if final_title and final_title not in self.used_titles:
+                        self.used_titles.append(final_title)
+                        changed = True
+                    if suffix and suffix not in self.used_suffixes:
+                        self.used_suffixes.append(suffix)
+                        changed = True
+                    if changed:
+                        for c in self.categories:
+                            if c["name"] == self.current_cat:
+                                c["used_titles"] = list(self.used_titles)
+                                c["used_suffixes"] = list(self.used_suffixes)
+                                break
+                        self._write_categories()
                 enq_msg = ""
                 if do_enq and acc_name and acc_name != "(계정 없음)":
                     enq_plats = [p for p in plats if p in ("naver", "threads")]
@@ -1360,7 +1427,8 @@ class QueueTab(ctk.CTkFrame):
         bar.pack(fill="x", pady=(0, 6))
         for text, cmd, kw in (("새로고침", self.refresh, {}), ("▲", lambda: self.move(-1), {"width": 40}),
                               ("▼", lambda: self.move(1), {"width": 40}),
-                              ("대기(pending)로 되돌리기", self.reset_status, {}),
+                              ("대기(pending)로 되돌리기", lambda: self.set_status("pending"), {}),
+                              ("완료(done)로 변경", lambda: self.set_status("done"), {"fg_color": "#2e8b57", "hover_color": "#236b43"}),
                               ("선택 삭제", self.delete, {"fg_color": "#c0392b", "hover_color": "#992d22"})):
             ctk.CTkButton(bar, text=text, command=cmd, font=FONT, **kw).pack(side="left", padx=(0, 6))
         ctk.CTkLabel(bar, text="위에서 아래 순서로 게시됩니다", font=FONT, text_color="#666").pack(side="right")
@@ -1397,10 +1465,10 @@ class QueueTab(ctk.CTkFrame):
         if select:
             self.tree.selection_set([str(i) for i in select])
 
-    def reset_status(self):
+    def set_status(self, status: str):
         sel = self._selected()
         for i in sel:
-            self.rows[i]["status"] = "pending"
+            self.rows[i]["status"] = status
         if sel:
             self._commit(sel)
 
@@ -1445,6 +1513,36 @@ class RunTab(ctk.CTkFrame):
         self.stop_btn.pack(side="right")
         self.run_btn = ctk.CTkButton(bar, text="실행", width=80, font=FONT, command=self.start)
         self.run_btn.pack(side="right", padx=8)
+
+        # 임시저장함 일괄 예약 발행 바
+        import datetime as dt
+        sbar = ctk.CTkFrame(self, fg_color="transparent")
+        sbar.pack(fill="x", pady=(0, 8))
+        ctk.CTkLabel(sbar, text="임시저장함 일괄 예약:", font=("맑은 고딕", 12, "bold")).pack(side="left")
+        accounts = load_accounts()
+        self.sched_acc = ctk.CTkOptionMenu(sbar, values=accounts or ["(계정 없음)"], width=90, font=FONT)
+        self.sched_acc.pack(side="left", padx=(6, 8))
+        now = dt.datetime.now() + dt.timedelta(hours=1)
+        self.sched_date = ctk.CTkEntry(sbar, width=105, font=FONT)
+        self.sched_date.insert(0, now.strftime("%Y-%m-%d"))
+        self.sched_date.pack(side="left")
+        self.sched_hour = ctk.CTkOptionMenu(sbar, values=[f"{h:02d}" for h in range(24)], width=65, font=FONT)
+        self.sched_hour.set(f"{now.hour:02d}")
+        self.sched_hour.pack(side="left", padx=(4, 2))
+        ctk.CTkLabel(sbar, text="시", font=FONT).pack(side="left")
+        self.sched_min = ctk.CTkOptionMenu(sbar, values=["00", "10", "20", "30", "40", "50"], width=65, font=FONT)
+        self.sched_min.set("00")
+        self.sched_min.pack(side="left", padx=(4, 2))
+        ctk.CTkLabel(sbar, text="분  최대", font=FONT).pack(side="left")
+        self.sched_max = ctk.CTkEntry(sbar, width=48, font=FONT)
+        self.sched_max.insert(0, "0")
+        self.sched_max.pack(side="left", padx=(4, 2))
+        ctk.CTkLabel(sbar, text="건(0=전체)", font=FONT).pack(side="left", padx=(0, 8))
+        self.sched_private = tk.BooleanVar(value=False)
+        ctk.CTkCheckBox(sbar, text="비공개", variable=self.sched_private, font=FONT, width=68).pack(side="left", padx=(0, 8))
+        self.sched_btn = ctk.CTkButton(sbar, text="📅 임시저장함 일괄 예약", width=165, font=FONT,
+                                       fg_color="#1f6aa5", command=self.start_schedule_drafts)
+        self.sched_btn.pack(side="left")
         self.log = ctk.CTkTextbox(self, font=("Consolas", 12), wrap="word")
         self.log.pack(fill="both", expand=True)
         self.log.insert("end", "대기열(pending)을 위에서부터 순서대로 처리합니다.\n"
@@ -1475,6 +1573,42 @@ class RunTab(ctk.CTkFrame):
         self.proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         self.run_btn.configure(state="disabled")
+        self.sched_btn.configure(state="disabled")
+        self.stop_btn.configure(state="normal")
+        threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
+        self.after(150, self._poll)
+
+    def start_schedule_drafts(self):
+        if self.proc:
+            return
+        acc = self.sched_acc.get()
+        if not acc or acc == "(계정 없음)":
+            showerror("계정 없음", "config.yaml 에 accounts 를 설정하세요.")
+            return
+        dt_str = f"{self.sched_date.get().strip()} {self.sched_hour.get()}:{self.sched_min.get()}"
+        try:
+            max_n = int(self.sched_max.get().strip() or "0")
+        except ValueError:
+            showerror("입력 오류", "최대 건수는 숫자로 입력하세요.")
+            return
+        dry = self.dry.get()
+        priv = self.sched_private.get()
+        vis = "비공개" if priv else "기본 공개"
+        if not dry and not yesno(
+                "임시저장함 일괄 예약",
+                f"계정 '{acc}' 의 네이버 임시저장함 글들을\n[{dt_str}] ({vis}) 으로 일괄 예약 발행합니다.\n\n계속할까요?"):
+            return
+        cmd = [sys.executable, "-u", "main.py", "--schedule-drafts", acc, "--schedule-at", dt_str, "--max-drafts", str(max_n)]
+        if priv:
+            cmd.append("--private")
+        if dry:
+            cmd.append("--dry-run")
+        self._log(f"\n$ {' '.join(cmd[1:])}\n")
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"}
+        self.proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
+                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self.run_btn.configure(state="disabled")
+        self.sched_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
         threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
         self.after(150, self._poll)
@@ -1501,6 +1635,7 @@ class RunTab(ctk.CTkFrame):
             self._log(f"\n[종료] 종료코드 {code}\n")
             self.proc = None
             self.run_btn.configure(state="normal")
+            self.sched_btn.configure(state="normal")
             self.stop_btn.configure(state="disabled")
             self.app.queue_tab.refresh()
         else:

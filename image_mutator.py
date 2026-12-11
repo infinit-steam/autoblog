@@ -19,14 +19,17 @@ def _channel_lut(delta: int) -> list[int]:
     return [max(0, min(255, v + delta)) for v in range(256)]
 
 
-def mutate_image(src: Path, dst: Path | None = None, rgb_delta: int = 3, pixel_nudges: int = 64) -> Path:
-    """src 이미지의 R/G/B 채널과 일부 픽셀 RGB 값을 미세 변형해 dst(기본: src 덮어쓰기)에 저장."""
+def mutate_image(src: Path, dst: Path | None = None, rgb_delta: int = 3, pixel_nudges: int = 64,
+                 max_side: int = 1600) -> Path:
+    """src 이미지의 R/G/B 채널과 일부 픽셀 RGB 값을 미세 변형하고 필요 시 리사이즈해 dst에 저장."""
     src = Path(src)
     dst = Path(dst) if dst else src
     delta = max(1, int(rgb_delta))
 
     with Image.open(src) as raw:
         im = ImageOps.exif_transpose(raw)
+        if max_side and max(im.size) > max_side:
+            im.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
         has_alpha = im.mode in ("RGBA", "LA") and dst.suffix.lower() in (".png", ".webp")
         if has_alpha:
             rgba = im.convert("RGBA")
@@ -60,9 +63,9 @@ def mutate_image(src: Path, dst: Path | None = None, rgb_delta: int = 3, pixel_n
         ext = dst.suffix.lower()
         dst.parent.mkdir(parents=True, exist_ok=True)
         if ext in (".jpg", ".jpeg"):
-            out.convert("RGB").save(dst, "JPEG", quality=random.randint(88, 95), optimize=True)
+            out.convert("RGB").save(dst, "JPEG", quality=random.randint(85, 92), optimize=True)
         elif ext == ".webp":
-            out.save(dst, "WEBP", quality=random.randint(88, 95))
+            out.save(dst, "WEBP", quality=random.randint(85, 92))
         else:
             out.save(dst, "PNG", optimize=True)
     return dst

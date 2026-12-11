@@ -1,5 +1,6 @@
 """Dolphin{Anty} Local API 래퍼 + Playwright CDP 연결."""
 from contextlib import contextmanager
+import time
 from urllib.parse import urlparse, urlunparse
 import requests
 from playwright.sync_api import sync_playwright
@@ -41,27 +42,39 @@ class Dolphin:
         params = {"automation": 1}
         if headless:
             params["headless"] = 1
-        try:
-            r = requests.get(
-                f"{self.base}/v1.0/browser_profiles/{pid}/start",
-                params=params,
-                timeout=60,
-            )
-            if not r.ok:
-                detail = r.text.strip()
-                if r.status_code == 409:
-                    raise RuntimeError(
-                        f"Dolphin 프로필({pid}) 시작 충돌(409): 프로필이 이미 열려 있거나 사용 중입니다.\n"
-                        f"Dolphin 앱에서 해당 프로필을 닫은(Stop) 뒤 다시 실행하세요. (응답: {detail})"
-                    )
-                raise RuntimeError(f"Dolphin 프로필({pid}) 시작 실패 (HTTP {r.status_code}): {detail}")
-        except RuntimeError:
-            raise
-        except requests.RequestException as e:
-            raise RuntimeError(
-                f"Dolphin 프로필({pid}) 시작 요청 실패: {e}\n"
-                "Dolphin 앱 실행 여부, 프로필 ID, 유료 플랜(automation 지원)을 확인하세요."
-            ) from e
+
+        last_detail = ""
+        for attempt in range(4):
+            try:
+                r = requests.get(
+                    f"{self.base}/v1.0/browser_profiles/{pid}/start",
+                    params=params,
+                    timeout=60,
+                )
+            except requests.RequestException as e:
+                raise RuntimeError(
+                    f"Dolphin 프로필({pid}) 시작 요청 실패: {e}\n"
+                    "Dolphin 앱 실행 여부, 프로필 ID, 유료 플랜(automation 지원)을 확인하세요."
+                ) from e
+
+            if r.ok:
+                break
+            last_detail = r.text.strip()
+            if r.status_code == 409 and attempt < 3:
+                # 직전 프로필 종료/동기화가 아직 진행 중이면 stop 후 잠시 대기했다가 재시도
+                try:
+                    self.stop(pid)
+                except Exception:
+                    pass
+                time.sleep(3 + attempt * 2)
+                continue
+            if r.status_code == 409:
+                raise RuntimeError(
+                    f"Dolphin 프로필({pid}) 시작 충돌(409): 프로필이 이미 열려 있거나 사용 중입니다.\n"
+                    f"Dolphin 앱에서 해당 프로필을 닫은(Stop) 뒤 다시 실행하세요. (응답: {last_detail})"
+                )
+            raise RuntimeError(f"Dolphin 프로필({pid}) 시작 실패 (HTTP {r.status_code}): {last_detail}")
+
         data = r.json()
         if not data.get("success"):
             raise RuntimeError(
@@ -115,5 +128,6 @@ def open_profile(dolphin: Dolphin, profile_id: str, headless: bool = False):
                 pass
             try:
                 dolphin.stop(profile_id)
+                time.sleep(2.5)
             except Exception as e:
                 print(f"[주의] Dolphin 프로필({profile_id}) 종료 실패: {e}", flush=True)
